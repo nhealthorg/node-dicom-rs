@@ -3231,9 +3231,9 @@ export interface StoreScuOptions {
 
 export interface StoreScuS3File {
   key: string
-  versionId: string
-  sizeBytes: number
-  sha256: string
+  versionId?: string
+  sizeBytes?: number
+  sha256?: string
 }
 
 /** Study hierarchy data for OnStudyCompleted event */

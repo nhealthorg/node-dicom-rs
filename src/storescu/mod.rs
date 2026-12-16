@@ -1,4 +1,4 @@
-use napi::bindgen_prelude::{AsyncTask, Object};
+use napi::bindgen_prelude::{AsyncTask, Either, Null, Object};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Result as NapiResult};
 use serde::{Deserialize, Serialize};
@@ -191,21 +191,25 @@ enum FileSource {
 #[derive(Debug, Clone)]
 struct VerifiedS3Object {
     key: String,
-    version_id: String,
-    size_bytes: u64,
-    sha256: String,
+    version_id: Option<String>,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
 }
 
 impl VerifiedS3Object {
     fn verify(&self, bytes: &[u8]) -> Result<(), Error> {
         use sha2::{Digest, Sha256};
 
-        if bytes.len() as u64 != self.size_bytes {
-            return Err(Error::Transfer { message: "S3 object size mismatch".into() });
+        if let Some(size_bytes) = self.size_bytes {
+            if bytes.len() as u64 != size_bytes {
+                return Err(Error::Transfer { message: "S3 object size mismatch".into() });
+            }
         }
-        let actual = format!("{:x}", Sha256::digest(bytes));
-        if !actual.eq_ignore_ascii_case(&self.sha256) {
-            return Err(Error::Transfer { message: "S3 object SHA-256 mismatch".into() });
+        if let Some(expected_sha256) = &self.sha256 {
+            let actual = format!("{:x}", Sha256::digest(bytes));
+            if !actual.eq_ignore_ascii_case(expected_sha256) {
+                return Err(Error::Transfer { message: "S3 object SHA-256 mismatch".into() });
+            }
         }
         Ok(())
     }
@@ -214,15 +218,18 @@ impl VerifiedS3Object {
 #[napi(object)]
 pub struct StoreScuS3File {
     pub key: String,
-    pub version_id: String,
-    pub size_bytes: f64,
-    pub sha256: String,
+    #[napi(ts_type = "string")]
+    pub version_id: Option<Either<String, Null>>,
+    #[napi(ts_type = "number")]
+    pub size_bytes: Option<Either<f64, Null>>,
+    #[napi(ts_type = "string")]
+    pub sha256: Option<Either<String, Null>>,
 }
 
 async fn read_s3_source(bucket: &s3::Bucket, source: &FileSource) -> Result<Vec<u8>, Error> {
     let (key, version_id, verified) = match source {
         FileSource::S3(key) => (key.as_str(), None, None),
-        FileSource::S3Verified(object) => (object.key.as_str(), Some(object.version_id.as_str()), Some(object)),
+        FileSource::S3Verified(object) => (object.key.as_str(), object.version_id.as_deref(), Some(object)),
         _ => return Err(Error::Transfer { message: "Invalid S3 source".into() }),
     };
     let bytes = crate::utils::s3::s3_get_object_at_version(bucket, key, version_id).await
@@ -710,30 +717,64 @@ impl StoreScu {
         }
     }
 
-    /// Add a version-pinned S3 object with an expected size and SHA-256 digest.
+    /// Add an S3 object with optional version pinning, size, and SHA-256 checks.
     #[napi(ts_return_type = "void")]
     pub fn add_s3_file(&mut self, env: Env, file: StoreScuS3File) -> NapiResult<()> {
         if self.s3_config.is_none() {
             env.throw_error("s3Config is required for addS3File", None)?;
             return Ok(());
         }
-        if file.key.is_empty() || file.version_id.trim().is_empty() || file.version_id == "null" {
-            env.throw_error("A non-empty key and immutable versionId are required", None)?;
+        if file.key.is_empty() {
+            env.throw_error("A non-empty key is required", None)?;
             return Ok(());
         }
-        if !file.size_bytes.is_finite() || file.size_bytes < 0.0 || file.size_bytes.fract() != 0.0 || file.size_bytes > 9_007_199_254_740_991.0 {
+        let version_id = match file.version_id {
+            Some(Either::A(version_id)) => Some(version_id),
+            Some(Either::B(_)) => {
+                env.throw_error("versionId must be a non-empty immutable version ID", None)?;
+                return Ok(());
+            }
+            None => None,
+        };
+        if version_id.as_ref().is_some_and(|version_id| {
+            version_id.trim().is_empty() || version_id == "null"
+        }) {
+            env.throw_error("versionId must be a non-empty immutable version ID", None)?;
+            return Ok(());
+        }
+        let size_bytes = match file.size_bytes {
+            Some(Either::A(size_bytes)) => Some(size_bytes),
+            Some(Either::B(_)) => {
+                env.throw_error("sizeBytes must be a non-negative safe integer", None)?;
+                return Ok(());
+            }
+            None => None,
+        };
+        if size_bytes.is_some_and(|size_bytes| {
+            !size_bytes.is_finite() || size_bytes < 0.0 || size_bytes.fract() != 0.0 || size_bytes > 9_007_199_254_740_991.0
+        }) {
             env.throw_error("sizeBytes must be a non-negative safe integer", None)?;
             return Ok(());
         }
-        if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let sha256 = match file.sha256 {
+            Some(Either::A(sha256)) => Some(sha256),
+            Some(Either::B(_)) => {
+                env.throw_error("sha256 must contain 64 hexadecimal characters", None)?;
+                return Ok(());
+            }
+            None => None,
+        };
+        if sha256.as_ref().is_some_and(|sha256| {
+            sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
             env.throw_error("sha256 must contain 64 hexadecimal characters", None)?;
             return Ok(());
         }
         self.file_sources.push(FileSource::S3Verified(VerifiedS3Object {
             key: file.key,
-            version_id: file.version_id,
-            size_bytes: file.size_bytes as u64,
-            sha256: file.sha256,
+            version_id,
+            size_bytes: size_bytes.map(|size_bytes| size_bytes as u64),
+            sha256,
         }));
         Ok(())
     }
@@ -1757,14 +1798,25 @@ mod tests {
     fn verified_s3_object_rejects_size_and_hash_mismatches() {
         let mut object = VerifiedS3Object {
             key: "object".into(),
-            version_id: "version".into(),
-            size_bytes: 3,
-            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            version_id: Some("version".into()),
+            size_bytes: Some(3),
+            sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()),
         };
         assert!(object.verify(b"abc").is_ok());
         assert!(object.verify(b"ab").unwrap_err().to_string().contains("size mismatch"));
-        object.sha256 = "0".repeat(64);
+        object.sha256 = Some("0".repeat(64));
         assert!(object.verify(b"abc").unwrap_err().to_string().contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn verified_s3_object_skips_unspecified_integrity_checks() {
+        let object = VerifiedS3Object {
+            key: "object".into(),
+            version_id: None,
+            size_bytes: None,
+            sha256: None,
+        };
+        assert!(object.verify(b"any bytes").is_ok());
     }
 
     #[test]

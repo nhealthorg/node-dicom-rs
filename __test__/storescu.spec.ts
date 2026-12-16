@@ -178,20 +178,38 @@ test('S3 metadata read times out', async t => {
   }
 })
 
-test('pinned S3 inputs require an immutable version and valid integrity metadata', t => {
+test('S3 inputs accept independently optional version and integrity metadata', t => {
   const sender = new StoreScu({ addr: '127.0.0.1:11112', s3Config: { bucket: 'bucket', accessKey: 'key', secretKey: 'secret' } })
   const valid = { key: 'instance.dcm', versionId: 'v1', sizeBytes: 3, sha256: '0'.repeat(64) }
+  const combinations = [
+    { key: valid.key },
+    { key: valid.key, versionId: valid.versionId },
+    { key: valid.key, sizeBytes: valid.sizeBytes },
+    { key: valid.key, sha256: valid.sha256 },
+    { key: valid.key, versionId: valid.versionId, sizeBytes: valid.sizeBytes },
+    { key: valid.key, versionId: valid.versionId, sha256: valid.sha256 },
+    { key: valid.key, sizeBytes: valid.sizeBytes, sha256: valid.sha256 },
+    valid,
+  ]
+  for (const combination of combinations) {
+    t.notThrows(() => sender.addS3File(combination))
+    sender.clean()
+  }
+  t.throws(() => sender.addS3File({ key: '' }), { message: /key/ })
+  t.throws(() => sender.addS3File({ key: valid.key, versionId: null as unknown as string }), { message: /versionId/ })
+  t.throws(() => sender.addS3File({ key: valid.key, sizeBytes: null as unknown as number }), { message: /sizeBytes/ })
+  t.throws(() => sender.addS3File({ key: valid.key, sha256: null as unknown as string }), { message: /sha256/ })
   for (const versionId of ['', 'null']) {
     t.throws(() => sender.addS3File({ ...valid, versionId }), { message: /versionId/ })
   }
-  for (const sizeBytes of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const sizeBytes of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN, Number.POSITIVE_INFINITY]) {
     t.throws(() => sender.addS3File({ ...valid, sizeBytes }), { message: /sizeBytes/ })
   }
   t.throws(() => sender.addS3File({ ...valid, sha256: 'not-a-hash' }), { message: /sha256/ })
   t.throws(() => new StoreScu({ addr: '127.0.0.1:11112' }).addS3File(valid), { message: /s3Config/ })
 })
 
-test('pinned S3 reads validate size and hash before association', async t => {
+test('S3 reads use the current version by default and independently verify supplied metadata', async t => {
   const bytes = await readFile(fixture)
   const requests: string[] = []
   const server = createHttpServer((request, response) => {
@@ -202,15 +220,57 @@ test('pinned S3 reads validate size and hash before association', async t => {
   const port = await listen(server)
   try {
     const config = { endpoint: `http://127.0.0.1:${port}`, bucket: 'bucket', accessKey: 'key', secretKey: 'secret' }
-    const sender = new StoreScu({ addr: '127.0.0.1:1', s3Config: config })
     const versionId = 'v+ /?&%'
-    sender.addS3File({ key: 'instance.dcm', versionId, sizeBytes: bytes.length + 1, sha256: '0'.repeat(64) })
-    await t.throwsAsync(sender.send(), { message: /size mismatch/ })
-    sender.clean()
-    sender.addS3File({ key: 'instance.dcm', versionId, sizeBytes: bytes.length, sha256: '0'.repeat(64) })
-    await t.throwsAsync(sender.send(), { message: /SHA-256 mismatch/ })
-    t.true(requests.length >= 2)
-    t.true(requests.every(path => new URL(path, 'http://localhost').searchParams.get('versionId') === versionId))
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    const cases = [
+      { input: { key: 'instance.dcm' }, queryVersion: null },
+      { input: { key: 'instance.dcm', versionId }, queryVersion: versionId },
+      { input: { key: 'instance.dcm', sizeBytes: bytes.length }, queryVersion: null },
+      { input: { key: 'instance.dcm', sha256 }, queryVersion: null },
+      { input: { key: 'instance.dcm', versionId, sizeBytes: bytes.length }, queryVersion: versionId },
+      { input: { key: 'instance.dcm', versionId, sha256 }, queryVersion: versionId },
+      { input: { key: 'instance.dcm', sizeBytes: bytes.length, sha256 }, queryVersion: null },
+      { input: { key: 'instance.dcm', versionId, sizeBytes: bytes.length, sha256 }, queryVersion: versionId },
+    ]
+
+    for (const { input, queryVersion } of cases) {
+      const sender = new StoreScu({ addr: '127.0.0.1:1', s3Config: config })
+      sender.addS3File(input)
+      await t.throwsAsync(sender.send())
+      sender.clean()
+      const requestUrl = new URL(requests.at(-1)!, 'http://localhost')
+      t.is(requestUrl.searchParams.get('versionId'), queryVersion)
+      t.is(requestUrl.pathname, '/bucket/instance.dcm')
+    }
+
+    for (const input of [
+      { key: 'instance.dcm', sizeBytes: bytes.length + 1 },
+      { key: 'instance.dcm', sha256: '0'.repeat(64) },
+    ]) {
+      const sender = new StoreScu({ addr: '127.0.0.1:1', s3Config: config })
+      sender.addS3File(input)
+      await t.throwsAsync(sender.send(), { message: /mismatch/ })
+      sender.clean()
+      t.is(new URL(requests.at(-1)!, 'http://localhost').searchParams.get('versionId'), null)
+    }
+
+    const requestCount = requests.length
+    const serverMissingVersion = createHttpServer((request, response) => {
+      requests.push(request.url ?? '')
+      response.writeHead(404, { 'Content-Length': 0 })
+      response.end()
+    })
+    const missingPort = await listen(serverMissingVersion)
+    try {
+      const sender = new StoreScu({ addr: '127.0.0.1:1', s3Config: { ...config, endpoint: `http://127.0.0.1:${missingPort}` } })
+      sender.addS3File({ key: 'instance.dcm', versionId })
+      await t.throwsAsync(sender.send(), { message: /S3 read failed/ })
+      const failedReadRequests = requests.slice(requestCount)
+      t.true(failedReadRequests.length > 0)
+      t.true(failedReadRequests.every(path => new URL(path, 'http://localhost').searchParams.get('versionId') === versionId))
+    } finally {
+      await close(serverMissingVersion)
+    }
   } finally {
     await close(server)
   }
@@ -241,6 +301,15 @@ realS3Test('versioned S3 objects are verified and sent to a real PACS', async t 
     sender.addS3File(source)
     t.is((await sender.send())[0].status, ResultStatus.Success)
     sender.clean()
+    for (const optionalMetadata of [
+      { key, versionId: older.VersionId, sizeBytes: bytes.length },
+      { key, versionId: older.VersionId, sha256: source.sha256 },
+      { key, versionId: older.VersionId },
+    ]) {
+      sender.addS3File(optionalMetadata)
+      t.is((await sender.send())[0].status, ResultStatus.Success)
+      sender.clean()
+    }
     sender.addS3File({ ...source, sha256: '0'.repeat(64) })
     await t.throwsAsync(sender.send(), { message: /SHA-256 mismatch/ })
     sender.clean()

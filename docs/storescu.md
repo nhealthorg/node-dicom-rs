@@ -50,7 +50,16 @@ try {
 }
 ```
 
-Obtain the version, size and SHA-256 from a trusted receipt. `sizeBytes` must be a non-negative JavaScript safe integer; `sha256` must be a 64-character hexadecimal digest. Empty or `null` version IDs are rejected. Both the validation read and the transfer read request the specified version and check size and SHA-256. A missing version or mismatch fails the transfer without falling back to the latest version. The S3 account needs `s3:GetObjectVersion`; `addFolder()` additionally needs `s3:ListBucket`. Folder listings do not pin versions.
+Only `key` is required. `versionId`, `sizeBytes` and `sha256` are independently optional; omit a field rather than passing `null`. When supplied, `versionId` must be non-empty; both the metadata-validation read and transfer read use that exact version. A failed versioned read fails the transfer without falling back to the latest object. Without `versionId`, each read uses the current object version. `sizeBytes`, when supplied, must be a non-negative JavaScript safe integer and is checked on each read. `sha256`, when supplied, must be a 64-character hexadecimal digest and is also checked on each read. Explicit `null`, invalid values or mismatches fail the call or transfer. Supplying neither integrity field skips content-integrity validation. For mutable keys, the current object may change between the validation and transfer reads; pin a version for a stable source. The S3 account needs `s3:GetObjectVersion` for pinned reads and `s3:GetObject` for unpinned reads; `addFolder()` additionally needs `s3:ListBucket`. Folder listings do not pin versions.
+
+The integrity fields can be provided independently:
+
+```typescript
+sender.addS3File({ key: 'instance.dcm' });
+sender.addS3File({ key: 'instance.dcm', versionId: 'version-123' });
+sender.addS3File({ key: 'instance.dcm', sizeBytes: 12345 });
+sender.addS3File({ key: 'instance.dcm', sha256: 'a'.repeat(64) });
+```
 
 The opt-in integration test creates and deletes a temporary versioned bucket. Set `STORESCU_S3_ENDPOINT`, `STORESCU_S3_ACCESS_KEY`, `STORESCU_S3_SECRET_KEY` and `STORESCU_TEST_ADDR` to isolated RustFS/MinIO and PACS test services, then run `npx ava __test__/storescu.spec.ts`. The credentials need permission to create, version and delete buckets and object versions.
 
