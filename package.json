@@ -67,8 +67,7 @@
     "test": "ava",
     "universal": "napi universal",
     "version": "napi version",
-    "release:sync-platform-versions": "yarn napi version && git add npm/*/package.json",
-    "bumpp": "bumpp --recursive -x \"yarn release:sync-platform-versions\""
+    "bumpp": "bumpp package.json npm/*/package.json"
   },
   "ava": {
     "extensions": [

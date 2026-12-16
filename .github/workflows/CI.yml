@@ -229,6 +229,36 @@ jobs:
         run: yarn artifacts
       - name: Sync npm package versions
         run: yarn napi version
+      - name: Verify release packages
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const root = require('./package.json')
+          const targets = {
+            'aarch64-apple-darwin': 'darwin-arm64',
+            'x86_64-apple-darwin': 'darwin-x64',
+            'aarch64-unknown-linux-gnu': 'linux-arm64-gnu',
+            'x86_64-unknown-linux-gnu': 'linux-x64-gnu',
+            'x86_64-pc-windows-msvc': 'win32-x64-msvc',
+          }
+          if (process.env.GITHUB_REF_NAME !== `v${root.version}`) {
+            throw new Error('Git tag does not match package version')
+          }
+          if (root.napi.targets.length !== Object.keys(targets).length ||
+              root.napi.targets.some(target => !Object.hasOwn(targets, target))) {
+            throw new Error('Release artifact mapping does not match napi.targets')
+          }
+          for (const suffix of Object.values(targets)) {
+            const directory = path.join('npm', suffix)
+            const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'package.json'), 'utf8'))
+            const binary = `${root.napi.binaryName}.${suffix}.node`
+            if (manifest.name !== `${root.name}-${suffix}` || manifest.version !== root.version ||
+                manifest.main !== binary || !fs.statSync(path.join(directory, binary)).isFile()) {
+              throw new Error(`Invalid release package: ${suffix}`)
+            }
+          }
+          NODE
       - name: List packages
         run: ls -R ./npm
         shell: bash
