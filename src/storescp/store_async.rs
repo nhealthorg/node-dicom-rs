@@ -323,7 +323,7 @@ pub async fn run_store_async(
         .await
         .whatever_context("could not establish association")?;
 
-    info!("New association from {}", association.client_ae_title());
+    info!("New association from {}", association.peer_ae_title());
     if *verbose {
         debug!(
             "> Presentation contexts: {:?}",
@@ -340,7 +340,7 @@ pub async fn run_store_async(
         association.requestor_max_pdu_length(),
     );
 
-    let peer_title = association.client_ae_title().to_string();
+    let peer_title = association.peer_ae_title().to_string();
     inner(
         association,
         *verbose,
@@ -759,7 +759,7 @@ async fn inner(
                         });
                         info!(
                             "Released association with {}",
-                            association.client_ae_title()
+                            association.peer_ae_title()
                         );
                         break;
                     }

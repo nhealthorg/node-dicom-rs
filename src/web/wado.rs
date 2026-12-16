@@ -3592,8 +3592,10 @@ mod tests {
       shutdown_tx: None,
     };
 
+    let mut new_entry = manifest_entry("opaque/new");
+    new_entry.sop_instance_uid = "1.2.3.4.6".to_string();
     WADO_RUNTIME
-      .block_on(server.ingest_manifest(vec![manifest_entry("opaque/new")], None))
+      .block_on(server.ingest_manifest(vec![new_entry], None))
       .unwrap();
     let metrics = WADO_RUNTIME
       .block_on(server.get_manifest_metrics())

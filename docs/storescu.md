@@ -2,6 +2,87 @@
 
 The `StoreScu` class implements a DICOM C-STORE Service Class User (SCU) client that sends DICOM files to remote PACS systems.
 
+## Transfer safety and cancellation
+
+`timeoutSeconds` (default: 30, minimum: 1) bounds each S3 list/read, association negotiation, per-file transfer including the C-STORE response, and association release. It is not a deadline for the entire batch. Local file parsing and transcoding are synchronous and cannot be interrupted immediately. S3 metadata validation runs in a blocking worker, so cancellation can wait until its S3 timeout expires.
+
+```typescript
+const sender = new StoreScu({ addr: 'PACS@127.0.0.1:4242', timeoutSeconds: 30 });
+sender.addFile('scan.dcm');
+
+const transfer = sender.send();
+const timer = setTimeout(() => sender.abort(), 60_000);
+try {
+    await transfer;
+} finally {
+    clearTimeout(timer);
+    sender.clean();
+}
+```
+
+`abort()` requests native cancellation and is idempotent. Always await the original `send()` settlement before retrying; concurrent sends on the same instance are rejected. `clean()` only clears queued sources and does not cancel a transfer. A timeout or abort does not prove that the PACS did not store an object: the response may have been lost. Reconcile with the PACS before retrying.
+
+`send()` rejects when any file fails or no supported files are found. A `0x0000` C-STORE response is required for file success; warnings and other nonzero status codes are reported as failures. File callbacks are dispatched asynchronously and may still be pending when the promise settles. `onTransferCompleted` is not guaranteed on setup errors, abort, or fail-first errors; it is not an authoritative native cancellation event.
+
+S3 `addFile()` performs an exact object GET; `addFolder()` lists the prefix. Both are unpinned and require immutable keys for integrity-sensitive exports. For versioned objects use `addS3File()`:
+
+```typescript
+const sender = new StoreScu({
+    addr: 'PACS@127.0.0.1:4242',
+    s3Config: {
+        endpoint: process.env.S3_ENDPOINT!,
+        bucket: process.env.S3_BUCKET!,
+        accessKey: process.env.S3_ACCESS_KEY!,
+        secretKey: process.env.S3_SECRET_KEY!
+    }
+});
+
+sender.addS3File({
+    key: receipt.objectKey,
+    versionId: receipt.versionId,
+    sizeBytes: receipt.sizeBytes,
+    sha256: receipt.sha256
+});
+try {
+    await sender.send();
+} finally {
+    sender.clean();
+}
+```
+
+Obtain the version, size and SHA-256 from a trusted receipt. `sizeBytes` must be a non-negative JavaScript safe integer; `sha256` must be a 64-character hexadecimal digest. Empty or `null` version IDs are rejected. Both the validation read and the transfer read request the specified version and check size and SHA-256. A missing version or mismatch fails the transfer without falling back to the latest version. The S3 account needs `s3:GetObjectVersion`; `addFolder()` additionally needs `s3:ListBucket`. Folder listings do not pin versions.
+
+The opt-in integration test creates and deletes a temporary versioned bucket. Set `STORESCU_S3_ENDPOINT`, `STORESCU_S3_ACCESS_KEY`, `STORESCU_S3_SECRET_KEY` and `STORESCU_TEST_ADDR` to isolated RustFS/MinIO and PACS test services, then run `npx ava __test__/storescu.spec.ts`. The credentials need permission to create, version and delete buckets and object versions.
+
+S3 region selection and separate connection/request timeout settings are not implemented. Existing progress callbacks and verbose logging outside the native event channel may contain paths or DICOM UIDs and must be treated as sensitive.
+
+## Native StoreSCU Events
+
+`onEvent` enables an experimental, transfer-scoped Rust-to-Node diagnostic channel:
+
+```typescript
+try {
+    await sender.send({
+        correlationId: 'export-123',
+        nativeDebug: true,
+        onEvent: (error, event) => {
+            if (!error) logger.info(event);
+        }
+    });
+} finally {
+    console.log(sender.getEventMetrics());
+    sender.clean();
+}
+```
+
+Events include a version, event and transfer IDs, UTC timestamp, level, component, name and optional `correlationId`. StoreSCU emits association, file, C-STORE send/response and final transfer events; `data.dicomStatus` contains the numeric C-STORE response status when available. `data.errorCode` contains a fixed diagnostic code for recognized failures. The optional correlation ID must be 1-128 ASCII letters, digits, `.`, `:`, `_` or `-`; do not put patient identifiers or secrets in it.
+
+Native `dicom-ul` tracing is forwarded as `native.trace` with its module, level and source line. Free-form Rust messages and tracing fields are deliberately omitted because they can contain AE titles, UIDs, paths or credentials. This means upstream events do not include their original message text. `nativeDebug` enables debug/trace events independently of `RUST_LOG` and defaults to `verbose`; info, warning and error events are otherwise enabled when `onEvent` is supplied. This is a StoreSCU-only prototype, not a process-wide event bus or an adapter for other services.
+
+Delivery is nonblocking and best effort. At most 128 events per StoreSCU instance may be pending; normal events stop at 112, reserving 16 slots for warning/error events. Even critical or final events may be dropped if the queue fills or Node shuts down. `getEventMetrics()` reports cumulative `pending`, `droppedNormal`, `droppedCritical` and `callbackErrors` counters. Poll metrics after pending events have drained; `send()` settlement does not guarantee callbacks have completed. Synchronous callback exceptions are counted and isolated; async callbacks must handle their own rejected promises. The transfer promise and progress callbacks remain the authoritative API, and delivery or log persistence is not guaranteed.
+
+The DICOM dependencies use 0.10.1, including the upstream asynchronous P-DATA writer fix introduced in 0.10.0 ([dicom-rs #783](https://github.com/Enet4/dicom-rs/pull/783)). The upstream command-line StoreSCU also exits the process on some errors; this library instead returns those failures to Node.js.
+
 ## Basic Usage
 
 ```typescript

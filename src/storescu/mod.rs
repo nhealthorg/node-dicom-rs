@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, broadcast};
 use crate::utils::S3Config;
 
 mod store_async;
+mod events;
 
 /**
  * Events emitted by the DICOM C-STORE SCU client during file transfer operations.
@@ -183,6 +184,53 @@ pub struct SendCallbacks {
 enum FileSource {
     Local(PathBuf),
     S3(String), // S3 key/path
+    S3Verified(VerifiedS3Object),
+    S3Prefix(String),
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedS3Object {
+    key: String,
+    version_id: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+impl VerifiedS3Object {
+    fn verify(&self, bytes: &[u8]) -> Result<(), Error> {
+        use sha2::{Digest, Sha256};
+
+        if bytes.len() as u64 != self.size_bytes {
+            return Err(Error::Transfer { message: "S3 object size mismatch".into() });
+        }
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        if !actual.eq_ignore_ascii_case(&self.sha256) {
+            return Err(Error::Transfer { message: "S3 object SHA-256 mismatch".into() });
+        }
+        Ok(())
+    }
+}
+
+#[napi(object)]
+pub struct StoreScuS3File {
+    pub key: String,
+    pub version_id: String,
+    pub size_bytes: f64,
+    pub sha256: String,
+}
+
+async fn read_s3_source(bucket: &s3::Bucket, source: &FileSource) -> Result<Vec<u8>, Error> {
+    let (key, version_id, verified) = match source {
+        FileSource::S3(key) => (key.as_str(), None, None),
+        FileSource::S3Verified(object) => (object.key.as_str(), Some(object.version_id.as_str()), Some(object)),
+        _ => return Err(Error::Transfer { message: "Invalid S3 source".into() }),
+    };
+    let bytes = crate::utils::s3::s3_get_object_at_version(bucket, key, version_id).await
+        .map_err(|error| Error::Transfer { message: format!("S3 read failed: {error}") })?;
+    if let Some(object) = verified {
+        object.verify(&bytes)?;
+    }
+    Ok(bytes)
 }
 
 /**
@@ -253,6 +301,8 @@ enum FileSource {
  */
 #[napi]
 pub struct StoreScu {
+    active_transfer: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    event_metrics: Arc<events::EventMetrics>,
     /// socket address to Store SCP,
     /// optionally with AE title
     /// (example: "STORE-SCP@127.0.0.1:104")
@@ -316,6 +366,8 @@ struct DicomFile {
 
 #[derive(Debug, Snafu)]
 enum Error {
+    #[snafu(display("{message}"))]
+    Transfer { message: String },
     /// Could not initialize SCU
     Scu {
         source: Box<dicom_ul::association::Error>,
@@ -361,6 +413,21 @@ enum Error {
     ConvertField {
         tag: Tag,
         source: dicom_core::value::ConvertValueError,
+    }
+}
+
+fn event_error_code(error: &Error) -> &'static str {
+    match error {
+        Error::Transfer { message } if message.contains("Association timed out") => "ASSOCIATION_TIMEOUT",
+        Error::Transfer { message } if message.contains("C-STORE timed out") => "C_STORE_TIMEOUT",
+        Error::Transfer { message } if message.contains("C-STORE returned status") => "C_STORE_FAILED",
+        Error::Transfer { message } if message.contains("S3 read timed out") || message.contains("S3 listing timed out") => "S3_TIMEOUT",
+        Error::Transfer { message } if message.contains("S3 object size mismatch") || message.contains("S3 object SHA-256 mismatch") => "S3_INTEGRITY_MISMATCH",
+        Error::Transfer { message } if message.contains("S3 read failed") || message.contains("S3 listing failed") => "S3_REQUEST_FAILED",
+        Error::Transfer { message } if message.contains("No supported files") => "NO_SUPPORTED_FILES",
+        Error::Scu { .. } => "ASSOCIATION_FAILED",
+        Error::NoPresentationContext | Error::NoNegotiatedTransferSyntax => "PRESENTATION_CONTEXT_FAILED",
+        _ => "TRANSFER_FAILED",
     }
 }
 
@@ -580,6 +647,8 @@ impl StoreScu {
         );
 
         StoreScu {
+            active_transfer: Arc::new(std::sync::Mutex::new(None)),
+            event_metrics: Arc::new(events::EventMetrics::default()),
             addr: options.addr,
             file_sources: file_sources,
             s3_config: options.s3_config,
@@ -634,13 +703,39 @@ impl StoreScu {
     #[napi]
     pub fn add_file(&mut self, path: String) {
         if self.s3_config.is_some() {
-            // S3 path - normalize by removing ./ prefix
-            let normalized = path.trim_start_matches("./").to_string();
-            self.file_sources.push(FileSource::S3(normalized));
+            self.file_sources.push(FileSource::S3(path));
         } else {
             // Local file
             self.file_sources.push(FileSource::Local(PathBuf::from(path)));
         }
+    }
+
+    /// Add a version-pinned S3 object with an expected size and SHA-256 digest.
+    #[napi(ts_return_type = "void")]
+    pub fn add_s3_file(&mut self, env: Env, file: StoreScuS3File) -> NapiResult<()> {
+        if self.s3_config.is_none() {
+            env.throw_error("s3Config is required for addS3File", None)?;
+            return Ok(());
+        }
+        if file.key.is_empty() || file.version_id.trim().is_empty() || file.version_id == "null" {
+            env.throw_error("A non-empty key and immutable versionId are required", None)?;
+            return Ok(());
+        }
+        if !file.size_bytes.is_finite() || file.size_bytes < 0.0 || file.size_bytes.fract() != 0.0 || file.size_bytes > 9_007_199_254_740_991.0 {
+            env.throw_error("sizeBytes must be a non-negative safe integer", None)?;
+            return Ok(());
+        }
+        if file.sha256.len() != 64 || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            env.throw_error("sha256 must contain 64 hexadecimal characters", None)?;
+            return Ok(());
+        }
+        self.file_sources.push(FileSource::S3Verified(VerifiedS3Object {
+            key: file.key,
+            version_id: file.version_id,
+            size_bytes: file.size_bytes as u64,
+            sha256: file.sha256,
+        }));
+        Ok(())
     }
 
     /**
@@ -676,12 +771,7 @@ impl StoreScu {
     #[napi]
     pub fn add_folder(&mut self, path: String) {
         if self.s3_config.is_some() {
-            // S3 folder (prefix) - normalize and ensure trailing slash for proper prefix matching
-            let mut normalized = path.trim_start_matches("./").to_string();
-            if !normalized.is_empty() && !normalized.ends_with('/') {
-                normalized.push('/');
-            }
-            self.file_sources.push(FileSource::S3(normalized));
+            self.file_sources.push(FileSource::S3Prefix(path));
         } else {
             // Local folder
             let path = PathBuf::from(path);
@@ -744,6 +834,20 @@ impl StoreScu {
     #[napi]
     pub fn clean(&mut self) {
         self.file_sources.clear();
+    }
+
+    /// Abort the active native transfer. Wait for send() to settle before retrying.
+    #[napi]
+    pub fn abort(&self) {
+        if let Some(sender) = self.active_transfer.lock().unwrap().as_ref() {
+            let _ = sender.send(true);
+        }
+    }
+
+    /// Return cumulative native event queue and callback metrics.
+    #[napi]
+    pub fn get_event_metrics(&self) -> events::DicomEventMetrics {
+        self.event_metrics.snapshot()
     }
 
     /**
@@ -834,10 +938,18 @@ impl StoreScu {
      * ```
      */
     #[napi(
-        ts_args_type = "callbacks?: { onTransferStarted?: (err: Error | null, event: TransferStartedEvent) => void, onFileSending?: (err: Error | null, event: FileSendingEvent) => void, onFileSent?: (err: Error | null, event: FileSentEvent) => void, onFileError?: (err: Error | null, event: FileErrorEvent) => void, onTransferCompleted?: (err: Error | null, event: TransferCompletedEvent) => void }",
+        ts_args_type = "callbacks?: { onTransferStarted?: (err: Error | null, event: TransferStartedEvent) => void, onFileSending?: (err: Error | null, event: FileSendingEvent) => void, onFileSent?: (err: Error | null, event: FileSentEvent) => void, onFileError?: (err: Error | null, event: FileErrorEvent) => void, onTransferCompleted?: (err: Error | null, event: TransferCompletedEvent) => void, onEvent?: (err: Error | null, event: DicomServiceEvent) => void, correlationId?: string, nativeDebug?: boolean }",
         ts_return_type = "Promise<Array<ResultObject>>"
     )]
     pub fn send(&self, env: Env, callbacks: Option<Object>) -> NapiResult<AsyncTask<StoreScuHandler>> {
+        let (on_event, correlation_id, native_debug) = if let Some(ref callbacks_obj) = callbacks {
+            (callbacks_obj.get::<events::EventCallback>("onEvent")?, callbacks_obj.get::<String>("correlationId")?, callbacks_obj.get::<bool>("nativeDebug")?)
+        } else {
+            (None, None, None)
+        };
+        let invalid_correlation = correlation_id.as_ref().is_some_and(|id| {
+            id.is_empty() || id.len() > 128 || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+        });
         let (on_transfer_started, on_file_sending, on_file_sent, on_file_error, on_transfer_completed) = 
             if let Some(callbacks_obj) = callbacks {
                 (
@@ -851,8 +963,24 @@ impl StoreScu {
                 (None, None, None, None, None)
             };
         
+        let (abort_sender, abort_receiver) = tokio::sync::watch::channel(false);
+        let active_acquired = {
+            let mut active = self.active_transfer.lock().unwrap();
+            if active.is_some() {
+                false
+            } else {
+                *active = Some(abort_sender);
+                true
+            }
+        };
         Ok(
         AsyncTask::new(StoreScuHandler {
+            active_transfer: self.active_transfer.clone(),
+            event_metrics: self.event_metrics.clone(),
+            invalid_correlation,
+            event_sink: on_event.map(|callback| events::EventSink::new(callback, self.event_metrics.clone(), correlation_id, native_debug.unwrap_or(self.verbose))),
+            abort_receiver,
+            active_acquired,
             addr: self.addr.clone(),
             file_sources: self.file_sources.clone(),
             s3_config: self.s3_config.clone(),
@@ -882,6 +1010,12 @@ impl StoreScu {
 }
 
 pub struct StoreScuHandler {
+    active_transfer: Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
+    event_metrics: Arc<events::EventMetrics>,
+    event_sink: Option<events::EventSink>,
+    invalid_correlation: bool,
+    abort_receiver: tokio::sync::watch::Receiver<bool>,
+    active_acquired: bool,
     addr: String,
     file_sources: Vec<FileSource>,
     s3_config: Option<S3Config>,
@@ -914,7 +1048,16 @@ impl napi::Task for StoreScuHandler {
     type Output = Vec<ResultObject>;
 
     fn compute(&mut self) -> napi::bindgen_prelude::Result<Self::Output> {
+        if !self.active_acquired {
+            return Err(napi::Error::from_reason("A StoreSCU transfer is already active"));
+        }
+        if self.invalid_correlation {
+            *self.active_transfer.lock().unwrap() = None;
+            return Err(napi::Error::from_reason("correlationId must contain 1-128 ASCII letters, digits, '.', ':', '_' or '-'"));
+        }
         let args = StoreScu {
+            active_transfer: self.active_transfer.clone(),
+            event_metrics: self.event_metrics.clone(),
             addr: self.addr.clone(),
             file_sources: self.file_sources.clone(),
             s3_config: self.s3_config.clone(),
@@ -950,14 +1093,38 @@ impl napi::Task for StoreScuHandler {
         let on_transfer_started = self.on_transfer_started.clone();
         let on_transfer_completed = self.on_transfer_completed.clone();
 
-        rt.block_on(async move {
-            run_async(args, callbacks, on_transfer_started, on_transfer_completed).await.map_err(|e| {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+        let event_sink = self.event_sink.clone();
+        if let Some(sink) = &event_sink { sink.emit("info", "storescu", "transfer.start", None); }
+        let dispatch = event_sink.as_ref().map(|sink| tracing::Dispatch::new(tracing_subscriber::registry().with(sink.clone())));
+        let worker_sink = event_sink.clone();
+        let mut abort_receiver = self.abort_receiver.clone();
+        let transfer = async move {
+            tokio::select! {
+                result = run_async(args, callbacks, on_transfer_started, on_transfer_completed, worker_sink) => result,
+                _ = abort_receiver.wait_for(|aborted| *aborted) => Err(Error::Transfer { message: "Transfer aborted".into() }),
+            }
+        };
+        let result = match dispatch {
+            Some(dispatch) => rt.block_on(transfer.with_subscriber(dispatch)),
+            None => rt.block_on(transfer),
+        };
+        drop(rt);
+        if let Some(sink) = &event_sink {
+            match &result {
+                Ok(_) => sink.emit("info", "storescu", "transfer.completed", None),
+                Err(Error::Transfer { message }) if message == "Transfer aborted" => sink.emit_with_code("warn", "storescu", "transfer.aborted", None, Some("ABORTED")),
+                Err(error) => sink.emit_with_code("error", "storescu", "transfer.failed", None, Some(event_error_code(error))),
+            }
+        }
+        *self.active_transfer.lock().unwrap() = None;
+        result.map_err(|e| {
                 napi::Error::new(
                     napi::Status::GenericFailure,
                     format!("Failed to send files: {}", e),
                 )
             })
-        })
     }
 
     fn resolve(
@@ -974,14 +1141,18 @@ async fn run_async(
     callbacks: store_async::StoreCallbacks,
     on_transfer_started: Option<Arc<ThreadsafeFunction<TransferStartedEvent, ()>>>,
     on_transfer_completed: Option<Arc<ThreadsafeFunction<TransferCompletedEvent, ()>>>,
+    event_sink: Option<events::EventSink>,
 ) -> Result<Vec<ResultObject>, Error> {
     use dicom_ul::ClientAssociationOptions;
+    use tracing::instrument::WithSubscriber;
     let StoreScu {
+        active_transfer: _,
+        event_metrics: _,
         addr,
         file_sources,
         s3_config,
         verbose,
-        message_id: _,
+        message_id,
         calling_ae_title,
         called_ae_title,
         max_pdu_length,
@@ -998,6 +1169,10 @@ async fn run_async(
         timeout_seconds,
     } = args;
 
+    if concurrency == Some(0) || timeout_seconds == 0 {
+        return Err(Error::Transfer { message: "concurrency and timeoutSeconds must be greater than zero".into() });
+    }
+
     // never transcode if the feature is disabled
     if cfg!(not(feature = "transcode")) {
         never_transcode = true;
@@ -1009,7 +1184,7 @@ async fn run_async(
     
     // Expand S3 folders if needed
     let expanded_sources = if s3_config.is_some() {
-        expand_s3_sources(file_sources, &s3_config, verbose).await?
+        expand_s3_sources(file_sources, &s3_config, verbose, timeout_seconds).await?
     } else {
         file_sources
     };
@@ -1017,10 +1192,14 @@ async fn run_async(
     // Clone s3_config for check_files (will be moved into blocking task)
     let s3_config_clone = s3_config.clone();
     
+    let dispatch = event_sink.as_ref().map(|_| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
     let (dicom_files, presentation_contexts) =
-        tokio::task::spawn_blocking(move || check_files(expanded_sources, s3_config_clone, verbose, never_transcode))
+        tokio::task::spawn_blocking(move || {
+            let check = || check_files(expanded_sources, s3_config_clone, verbose, never_transcode, timeout_seconds);
+            match dispatch { Some(dispatch) => tracing::dispatcher::with_default(&dispatch, check), None => check() }
+        })
             .await
-            .unwrap();
+            .map_err(|e| Error::Transfer { message: format!("File validation worker failed: {e}") })??;
     let num_files = dicom_files.len();
     let dicom_files = Arc::new(Mutex::new(dicom_files));
     let mut tasks = tokio::task::JoinSet::new();
@@ -1075,10 +1254,13 @@ async fn run_async(
         let callbacks_clone = callbacks.clone();
         let successful_count_clone = successful_count.clone();
         let failed_count_clone = failed_count.clone();
-        tasks.spawn(async move {
+        let dispatch = event_sink.as_ref().map(|_| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
+        let worker = async move {
+            tracing::info!(action = "association.start");
             let mut scu_init = ClientAssociationOptions::new()
                 .calling_ae_title(calling_ae_title)
-                .max_pdu_length(max_pdu_length);
+                .max_pdu_length(max_pdu_length)
+                .connection_timeout(Duration::from_secs(timeout_seconds as u64));
 
             for (storage_sop_class_uid, transfer_syntax) in &pc {
                 scu_init = scu_init.with_presentation_context(storage_sop_class_uid, vec![transfer_syntax]);
@@ -1108,11 +1290,19 @@ async fn run_async(
                 scu_init = scu_init.jwt(jwt);
             }
 
-            let scu = scu_init
-                .establish_with_async(&addr)
-                .await
-                .map_err(Box::from)
-                .context(ScuSnafu)?;
+            let scu = match tokio::time::timeout(Duration::from_secs(timeout_seconds as u64), scu_init.establish_with_async(&addr)).await {
+                Err(_) => {
+                    tracing::error!(action = "association.timeout");
+                    return Err(Error::Transfer { message: format!("Association timed out after {timeout_seconds} seconds") });
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(action = "association.failed");
+                    return Err(Error::Scu { source: Box::new(error) });
+                }
+                Ok(Ok(scu)) => scu,
+            };
+
+            tracing::info!(action = "association.accepted");
 
             store_async::inner(
                 scu,
@@ -1128,18 +1318,32 @@ async fn run_async(
                 failed_count_clone,
                 throttle_delay_ms,
                 timeout_seconds,
+                message_id,
             )
             .await?;
 
             Ok::<(), Error>(())
-        });
+        };
+        match dispatch {
+            Some(dispatch) => { tasks.spawn(worker.with_subscriber(dispatch)); }
+            None => { tasks.spawn(worker); }
+        }
     }
+    let mut first_error = None;
     while let Some(result) = tasks.join_next().await {
-        if let Err(e) = result {
-            error!("{}", Report::from_error(e));
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(Error::Transfer { message: format!("Transfer worker failed: {e}") }),
+        };
+        if let Some(e) = failure {
             if fail_first {
-                std::process::exit(-2);
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(e);
             }
+            error!("{}", Report::from_error(&e));
+            if first_error.is_none() { first_error = Some(e.to_string()); }
         }
     }
 
@@ -1149,12 +1353,12 @@ async fn run_async(
 
     let duration = start_time.elapsed();
     let successful = *successful_count.lock().await;
-    let failed = *failed_count.lock().await;
+    let failed = (num_files as u32).saturating_sub(successful);
 
     // Emit OnTransferCompleted event
     if let Some(cb) = &on_transfer_completed {
         cb.call(Ok(TransferCompletedEvent {
-            message: "All files transferred successfully".to_string(),
+            message: if failed == 0 && first_error.is_none() { "All files transferred successfully" } else { "Transfer finished with errors" }.to_string(),
             data: Some(TransferCompletedData {
                 total_files: num_files as u32,
                 successful,
@@ -1164,6 +1368,9 @@ async fn run_async(
         }), ThreadsafeFunctionCallMode::NonBlocking);
     }
 
+    if failed > 0 || first_error.is_some() {
+        return Err(Error::Transfer { message: format!("Transfer failed: {successful} of {num_files} files sent successfully{}", first_error.map(|e| format!(": {e}")).unwrap_or_default()) });
+    }
     Ok(vec![ResultObject {
         status: ResultStatus::Success,
         message: "All files sent successfully".to_string(),
@@ -1174,6 +1381,7 @@ async fn expand_s3_sources(
     sources: Vec<FileSource>,
     s3_config: &Option<S3Config>,
     verbose: bool,
+    timeout_seconds: u32,
 ) -> Result<Vec<FileSource>, Error> {
     if s3_config.is_none() {
         return Ok(sources);
@@ -1187,12 +1395,15 @@ async fn expand_s3_sources(
     for source in sources {
         match source {
             FileSource::Local(path) => expanded.push(FileSource::Local(path)),
-            FileSource::S3(key) => {
+            FileSource::S3(key) => expanded.push(FileSource::S3(key)),
+            FileSource::S3Verified(object) => expanded.push(FileSource::S3Verified(object)),
+            FileSource::S3Prefix(key) => {
                 // List all objects with this prefix (recursively)
                 if verbose {
                     info!("Listing S3 objects with prefix: '{}'", key);
                 }
-                let s3_result = crate::utils::s3_list_objects(&bucket, &key).await;
+                let s3_result = tokio::time::timeout(Duration::from_secs(timeout_seconds as u64), crate::utils::s3_list_objects(&bucket, &key)).await
+                    .map_err(|_| Error::Transfer { message: format!("S3 listing timed out after {timeout_seconds} seconds") })?;
                 let objects = match s3_result {
                     Ok(objs) => {
                         if verbose {
@@ -1200,20 +1411,7 @@ async fn expand_s3_sources(
                         }
                         objs
                     },
-                    Err(e) => {
-                        error!("Failed to list S3 objects with prefix '{}': {:?}", key, e);
-                        return Err(Error::ReadFilePath {
-                            path: format!("s3://{}", key),
-                            source: Box::new(dicom_object::ReadError::ReadFile {
-                                filename: format!("s3://{}", key).into(),
-                                source: std::io::Error::new(
-                                    std::io::ErrorKind::Other,
-                                    format!("Failed to list S3 objects: {}", key),
-                                ),
-                                backtrace: std::backtrace::Backtrace::capture(),
-                            }),
-                        });
-                    }
+                    Err(e) => return Err(Error::Transfer { message: format!("S3 listing failed: {e}") }),
                 };
                 
                 if objects.is_empty() {
@@ -1252,7 +1450,8 @@ fn check_files(
     s3_config: Option<S3Config>,
     verbose: bool,
     never_transcode: bool,
-) -> (Vec<DicomFile>, HashSet<(String, String)>) {
+    timeout_seconds: u32,
+) -> Result<(Vec<DicomFile>, HashSet<(String, String)>), Error> {
     let mut dicom_files: Vec<DicomFile> = vec![];
     let mut presentation_contexts = HashSet::new();
 
@@ -1263,13 +1462,15 @@ fn check_files(
         let display_name = match &source {
             FileSource::Local(path) => path.display().to_string(),
             FileSource::S3(key) => format!("s3://{}", key),
+            FileSource::S3Verified(object) => format!("s3://{}", object.key),
+            FileSource::S3Prefix(key) => format!("s3://{}", key),
         };
 
         if verbose {
             info!("Checking file '{}'...", display_name);
         }
 
-        match check_file_source(&source, bucket.as_ref()) {
+        match check_file_source(&source, bucket.as_ref(), timeout_seconds) {
             Ok(dicom_file) => {
                 presentation_contexts.insert((
                     dicom_file.sop_class_uid.to_string(),
@@ -1293,46 +1494,40 @@ fn check_files(
                 dicom_files.push(dicom_file);
             }
             Err(e) => {
-                warn!("Could not open {} as DICOM: {:?}", display_name, e);
+                return Err(Error::Transfer { message: format!("Could not read DICOM source: {e}") });
             }
         }
     }
 
     if dicom_files.is_empty() {
-        eprintln!("No supported files to transfer");
-        std::process::exit(-1);
+        return Err(Error::Transfer { message: "No supported files to transfer".into() });
     }
-    (dicom_files, presentation_contexts)
+    Ok((dicom_files, presentation_contexts))
 }
 
-fn check_file_source(source: &FileSource, bucket: Option<&s3::Bucket>) -> Result<DicomFile, Error> {
+fn check_file_source(source: &FileSource, bucket: Option<&s3::Bucket>, timeout_seconds: u32) -> Result<DicomFile, Error> {
     match source {
         FileSource::Local(path) => check_file(path),
-        FileSource::S3(key) => check_s3_file(key, bucket.unwrap()),
+        FileSource::S3(_) | FileSource::S3Verified(_) => check_s3_file(source, bucket.unwrap(), timeout_seconds),
+        FileSource::S3Prefix(_) => Err(Error::Transfer { message: "Unexpanded S3 prefix".into() }),
     }
 }
 
-fn check_s3_file(key: &str, bucket: &s3::Bucket) -> Result<DicomFile, Error> {
+fn check_s3_file(source: &FileSource, bucket: &s3::Bucket, timeout_seconds: u32) -> Result<DicomFile, Error> {
+    let key = match source {
+        FileSource::S3(key) => key.as_str(),
+        FileSource::S3Verified(object) => object.key.as_str(),
+        _ => return Err(Error::Transfer { message: "Invalid S3 source".into() }),
+    };
     // Download file data from S3 temporarily to read metadata
     let rt = tokio::runtime::Handle::current();
     let s3_result = rt.block_on(async {
-        crate::utils::s3_get_object(bucket, key).await
+        tokio::time::timeout(Duration::from_secs(timeout_seconds as u64), read_s3_source(bucket, source)).await
+            .map_err(|_| Error::Transfer { message: format!("S3 read timed out after {timeout_seconds} seconds") })?
     });
     let data = match s3_result {
         Ok(d) => d,
-        Err(_e) => {
-            return Err(Error::ReadFilePath {
-                path: format!("s3://{}", key),
-                source: Box::new(dicom_object::ReadError::ReadFile {
-                    filename: format!("s3://{}", key).into(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("Failed to download S3 object: {}", key),
-                    ),
-                    backtrace: std::backtrace::Backtrace::capture(),
-                }),
-            });
-        }
+        Err(e) => return Err(e),
     };
 
     // Auto-detect file format by checking for DICM magic bytes at position 128
@@ -1350,8 +1545,8 @@ fn check_s3_file(key: &str, bucket: &s3::Bucket) -> Result<DicomFile, Error> {
                 })?;
             let meta = dicom_file.meta();
             (
-                meta.media_storage_sop_class_uid.clone(),
-                meta.media_storage_sop_instance_uid.clone(),
+                meta.media_storage_sop_class_uid.trim_end_matches('\0').to_string(),
+                meta.media_storage_sop_instance_uid.trim_end_matches('\0').to_string(),
                 meta.transfer_syntax.trim_end_matches('\0').to_string(),
             )
         } else {
@@ -1406,7 +1601,7 @@ fn check_s3_file(key: &str, bucket: &s3::Bucket) -> Result<DicomFile, Error> {
     
     // Don't cache data - we'll download again during send to save memory
     Ok(DicomFile {
-        source: FileSource::S3(key.to_string()),
+        source: source.clone(),
         sop_class_uid: storage_sop_class_uid.to_string(),
         sop_instance_uid: storage_sop_instance_uid.to_string(),
         file_transfer_syntax: String::from(ts.uid()),
@@ -1431,8 +1626,8 @@ fn check_file(file: &Path) -> Result<DicomFile, Error> {
 
     let meta = dicom_file.meta();
 
-    let storage_sop_class_uid = &meta.media_storage_sop_class_uid;
-    let storage_sop_instance_uid = &meta.media_storage_sop_instance_uid;
+    let storage_sop_class_uid = meta.media_storage_sop_class_uid.trim_end_matches('\0');
+    let storage_sop_instance_uid = meta.media_storage_sop_instance_uid.trim_end_matches('\0');
     let transfer_syntax_uid = &meta.transfer_syntax.trim_end_matches('\0');
     let ts = TransferSyntaxRegistry
         .get(transfer_syntax_uid)
@@ -1463,7 +1658,8 @@ fn check_presentation_contexts(
         })?;
 
     // Try to find an exact match for the file's transfer syntax first
-    let exact_match_pc = pcs.iter().find(|pc| pc.transfer_syntax == file_ts.uid());
+    let pcs: Vec<_> = pcs.iter().filter(|pc| pc.reason == dicom_ul::pdu::PresentationContextResultReason::Acceptance).cloned().collect();
+    let exact_match_pc = pcs.iter().find(|pc| (ignore_sop_class || pc.abstract_syntax == file.sop_class_uid) && pc.transfer_syntax == file_ts.uid());
 
     if let Some(pc) = exact_match_pc {
         return Ok((pc.clone(), pc.transfer_syntax.clone()));
@@ -1501,6 +1697,7 @@ fn check_presentation_contexts(
                 .or_else(||
                 // accept implicit VR little endian
                 pcs.iter()
+                    .filter(|pc| ignore_sop_class || pc.abstract_syntax == file.sop_class_uid)
                     .find(|pc| pc.transfer_syntax == uids::IMPLICIT_VR_LITTLE_ENDIAN))
                 .context(NoPresentationContextSnafu)?
         }
@@ -1545,8 +1742,55 @@ fn into_ts(
     _verbose: bool,
 ) -> Result<DefaultDicomObject, Error> {
     if ts_selected.uid() != dicom_file.meta().transfer_syntax() {
-        panic!("Transcoding feature is disabled, should not have tried to transcode")
+        Err(Error::Transfer { message: "Transcoding is disabled".into() })
     } else {
         Ok(dicom_file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_ul::pdu::{PresentationContextNegotiated, PresentationContextResultReason};
+
+    #[test]
+    fn verified_s3_object_rejects_size_and_hash_mismatches() {
+        let mut object = VerifiedS3Object {
+            key: "object".into(),
+            version_id: "version".into(),
+            size_bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        assert!(object.verify(b"abc").is_ok());
+        assert!(object.verify(b"ab").unwrap_err().to_string().contains("size mismatch"));
+        object.sha256 = "0".repeat(64);
+        assert!(object.verify(b"abc").unwrap_err().to_string().contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn presentation_context_requires_matching_sop_and_acceptance() {
+        let file = DicomFile {
+            source: FileSource::Local(PathBuf::from("test.dcm")),
+            sop_class_uid: "1.2.3".into(),
+            sop_instance_uid: "1.2.3.4".into(),
+            file_transfer_syntax: uids::EXPLICIT_VR_LITTLE_ENDIAN.into(),
+            ts_selected: None,
+            pc_selected: None,
+            data: None,
+        };
+        let context = |id, sop: &str, reason| PresentationContextNegotiated {
+            id,
+            reason,
+            abstract_syntax: sop.into(),
+            transfer_syntax: uids::EXPLICIT_VR_LITTLE_ENDIAN.into(),
+        };
+        let contexts = vec![
+            context(1, "1.2.5", PresentationContextResultReason::Acceptance),
+            context(3, "1.2.3", PresentationContextResultReason::UserRejection),
+            context(5, "1.2.3", PresentationContextResultReason::Acceptance),
+        ];
+        assert_eq!(check_presentation_contexts(&file, &contexts, false, true).unwrap().0.id, 5);
+        assert!(check_presentation_contexts(&file, &contexts[..2], false, true).is_err());
+        assert_eq!(check_presentation_contexts(&file, &contexts, true, true).unwrap().0.id, 1);
     }
 }

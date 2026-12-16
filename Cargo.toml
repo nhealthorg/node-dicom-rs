@@ -15,15 +15,15 @@ transcode = ["dep:dicom-pixeldata"]
 napi = { version = "3.8.5", default-features = false, features = ["napi8", "tokio_rt"] }
 napi-derive = { version = "3.5.4", features = ["type-def"] }
 clap = { version = "4.5.53", features = ["derive"] }
-dicom-dump = "=0.9.1"
-dicom-object = "=0.9.1"
-dicom-core = "0.9.1"
-dicom-ul = { version = "0.9.1", features = ["async"] }
-dicom-encoding = "0.9.1"
-dicom-dictionary-std = "0.9.0"
-dicom-transfer-syntax-registry = "0.9.1"
-dicom-pixeldata = { version = "0.9.1", optional = true}
-dicom-json = "0.9.0"
+dicom-dump = "0.10.1"
+dicom-object = "0.10.1"
+dicom-core = "0.10.1"
+dicom-ul = { version = "0.10.1", features = ["async"] }
+dicom-encoding = "0.10.1"
+dicom-dictionary-std = "0.10.1"
+dicom-transfer-syntax-registry = "0.10.1"
+dicom-pixeldata = { version = "0.10.1", optional = true}
+dicom-json = "0.10.1"
 walkdir = "2.5.0"
 indicatif = "0.18.3"
 snafu = "0.8.9"
@@ -31,6 +31,8 @@ tracing = "0.1.43"
 lazy_static = "1.5.0"
 serde_json = "1.0.145"
 serde = "1.0.228"
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rust-s3 = "=0.37.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }

@@ -4,22 +4,18 @@ use dicom_dictionary_std::tags;
 use dicom_encoding::TransferSyntaxIndex;
 use dicom_object::{open_file, FileDicomObject, InMemDicomObject};
 use dicom_transfer_syntax_registry::TransferSyntaxRegistry;
-use dicom_ul::{
-    association::Association,
-    pdu::{PDataValue, PDataValueType},
-    ClientAssociation, Pdu,
-};
+use dicom_ul::{pdu::{PDataValue, PDataValueType}, Pdu};
 use indicatif::ProgressBar;
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use snafu::{OptionExt, Report, ResultExt};
+use snafu::{OptionExt, ResultExt};
 use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Mutex};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 use crate::storescu::{
     check_presentation_contexts, into_ts, store_req_command, ConvertFieldSnafu, CreateCommandSnafu,
     DicomFile, Error, FileSendingEvent, FileSendingData, FileSentEvent, FileSentData, 
     FileErrorEvent, FileErrorData, FileSource, MissingAttributeSnafu, 
-    ReadDatasetSnafu, ReadFilePathSnafu, ScuSnafu, StoreScu, UnsupportedFileTransferSyntaxSnafu, WriteDatasetSnafu,
+    ReadDatasetSnafu, ReadFilePathSnafu, ScuSnafu, UnsupportedFileTransferSyntaxSnafu, WriteDatasetSnafu,
 };
 
 #[derive(Clone)]
@@ -36,11 +32,8 @@ pub async fn send_file(
     message_id: u16,
     progress_bar: Option<&Arc<tokio::sync::Mutex<ProgressBar>>>,
     verbose: bool,
-    fail_first: bool,
     callbacks: &StoreCallbacks,
     successful_count: Arc<Mutex<u32>>,
-    failed_count: Arc<Mutex<u32>>,
-    timeout_seconds: u32,
 ) -> Result<dicom_ul::association::client::AsyncClientAssociation<TcpStream>, Error>
 {
     let start_time = std::time::Instant::now();
@@ -49,7 +42,8 @@ pub async fn send_file(
         // Emit OnFileSending event
         let file_path = match &file.source {
             FileSource::Local(path) => path.display().to_string(),
-            FileSource::S3(key) => format!("s3://{}", key),
+            FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{}", key),
+            FileSource::S3Verified(object) => format!("s3://{}", object.key),
         };
         
         if let Some(cb) = &callbacks.on_file_sending {
@@ -83,27 +77,10 @@ pub async fn send_file(
                         path: path.display().to_string(),
                     })?
             }
-            FileSource::S3(key) => {
+            FileSource::S3(_) | FileSource::S3Verified(_) => {
                 // Download S3 file on-demand to minimize memory usage
-                use crate::utils::s3_get_object;
                 let bucket = s3_bucket.expect("S3 bucket should be available for S3 files");
-                let s3_result = s3_get_object(bucket, key).await;
-                let data = match s3_result {
-                    Ok(d) => d,
-                    Err(_e) => {
-                        return Err(Error::ReadFilePath {
-                            path: format!("s3://{}", key),
-                            source: Box::new(dicom_object::ReadError::ReadFile {
-                                filename: format!("s3://{}", key).into(),
-                                source: std::io::Error::new(
-                                    std::io::ErrorKind::Other,
-                                    format!("Failed to download S3 file for sending: {}", key),
-                                ),
-                                backtrace: std::backtrace::Backtrace::capture(),
-                            }),
-                        });
-                    }
-                };
+                let data = crate::storescu::read_s3_source(bucket, &file.source).await?;
                 
                 // Auto-detect file format by checking for DICM magic bytes
                 let has_dicm_magic = data.len() > 132 && &data[128..132] == b"DICM";
@@ -155,7 +132,16 @@ pub async fn send_file(
                         .context(ReadDatasetSnafu)?
                 }
             }
+            FileSource::S3Prefix(_) => return Err(Error::Transfer { message: "Unexpanded S3 prefix".into() }),
         };
+
+        let meta = dicom_file.meta();
+        if meta.media_storage_sop_class_uid.trim_end_matches('\0') != file.sop_class_uid
+            || meta.media_storage_sop_instance_uid.trim_end_matches('\0') != file.sop_instance_uid
+            || meta.transfer_syntax.trim_end_matches('\0') != file.file_transfer_syntax
+        {
+            return Err(Error::Transfer { message: "DICOM source changed after validation".into() });
+        }
         
         let ts_selected = TransferSyntaxRegistry
             .get(&ts_uid_selected)
@@ -176,7 +162,8 @@ pub async fn send_file(
         if verbose {
             let source_display = match &file.source {
                 FileSource::Local(path) => path.display().to_string(),
-                FileSource::S3(key) => format!("s3://{}", key),
+                FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{}", key),
+                FileSource::S3Verified(object) => format!("s3://{}", object.key),
             };
             info!(
                 "Sending file {} (~ {} kB), uid={}, sop={}, ts={}",
@@ -188,6 +175,7 @@ pub async fn send_file(
             );
         }
 
+        tracing::info!(action = "cstore.send");
         if nbytes < scu.acceptor_max_pdu_length().saturating_sub(100) as usize {
             let pdu = Pdu::PData {
                 data: vec![
@@ -221,8 +209,8 @@ pub async fn send_file(
 
             {
                 let mut pdata = scu.send_pdata(pc_selected.id);
-                pdata.write_all(&object_data).await.unwrap();
-                //.whatever_context("Failed to send C-STORE-RQ P-Data")?;
+                pdata.write_all(&object_data).await.map_err(|e| Error::Transfer { message: format!("Failed to write C-STORE data: {e}") })?;
+                pdata.finish().await.map_err(|e| Error::Transfer { message: format!("Failed to finish C-STORE data: {e}") })?;
             }
         }
 
@@ -230,29 +218,55 @@ pub async fn send_file(
             debug!("Awaiting response...");
         }
 
-        // Wait for response with configurable timeout to avoid hanging indefinitely
-        if verbose {
-            error!("C-STORE response timeout after {} seconds", timeout_seconds);
-        }
-        
-        let rsp_pdu = tokio::time::timeout(
-            tokio::time::Duration::from_secs(timeout_seconds as u64),
-            scu.receive()
-        )
-        .await
-        .map_err(|_| Error::NoNegotiatedTransferSyntax)?
-        .map_err(Box::from)
-        .context(ScuSnafu)?;
+        tracing::debug!(action = "cstore.await_response");
+        let mut command_data = Vec::new();
+        let rsp_pdu = loop {
+            match scu.receive().await.map_err(Box::from).context(ScuSnafu)? {
+                Pdu::PData { data } => {
+                    if data.is_empty() {
+                        return Err(Error::Transfer { message: "Empty C-STORE response".into() });
+                    }
+                    let mut complete = false;
+                    for value in data {
+                        if complete || value.presentation_context_id != pc_selected.id || value.value_type != PDataValueType::Command {
+                            return Err(Error::Transfer { message: "Invalid C-STORE response fragment".into() });
+                        }
+                        if command_data.len().saturating_add(value.data.len()) > 1024 * 1024 {
+                            return Err(Error::Transfer { message: "C-STORE response command is too large".into() });
+                        }
+                        command_data.extend_from_slice(&value.data);
+                        complete = value.is_last;
+                    }
+                    if complete {
+                        break Pdu::PData { data: vec![PDataValue {
+                            presentation_context_id: pc_selected.id,
+                            value_type: PDataValueType::Command,
+                            is_last: true,
+                            data: command_data,
+                        }] };
+                    }
+                }
+                pdu => break pdu,
+            }
+        };
 
         match rsp_pdu {
             Pdu::PData { data } => {
-                let data_value = &data[0];
+                let data_value = data.first().ok_or_else(|| Error::Transfer { message: "Empty C-STORE response".into() })?;
+                if data_value.presentation_context_id != pc_selected.id || data_value.value_type != PDataValueType::Command || !data_value.is_last {
+                    return Err(Error::Transfer { message: "Invalid or fragmented C-STORE response".into() });
+                }
 
                 let cmd_obj = InMemDicomObject::read_dataset_with_ts(
                     &data_value.data[..],
                     &dicom_transfer_syntax_registry::entries::IMPLICIT_VR_LITTLE_ENDIAN.erased(),
                 )
                 .context(ReadDatasetSnafu)?;
+                let command = cmd_obj.element(tags::COMMAND_FIELD).context(MissingAttributeSnafu { tag: tags::COMMAND_FIELD })?.to_int::<u16>().context(ConvertFieldSnafu { tag: tags::COMMAND_FIELD })?;
+                let response_id = cmd_obj.element(tags::MESSAGE_ID_BEING_RESPONDED_TO).context(MissingAttributeSnafu { tag: tags::MESSAGE_ID_BEING_RESPONDED_TO })?.to_int::<u16>().context(ConvertFieldSnafu { tag: tags::MESSAGE_ID_BEING_RESPONDED_TO })?;
+                if command != 0x8001 || response_id != message_id {
+                    return Err(Error::Transfer { message: "C-STORE response does not match the request".into() });
+                }
                 if verbose {
                     debug!("Full response: {:?}", cmd_obj);
                 }
@@ -261,6 +275,7 @@ pub async fn send_file(
                     .context(MissingAttributeSnafu { tag: tags::STATUS })?
                     .to_int::<u16>()
                     .context(ConvertFieldSnafu { tag: tags::STATUS })?;
+                tracing::info!(action = "cstore.response", dicom_status = status as u64);
                 let storage_sop_instance_uid = file
                     .sop_instance_uid
                     .trim_end_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -283,7 +298,8 @@ pub async fn send_file(
                         // Emit OnFileSent event
                         let file_path = match &file.source {
                             FileSource::Local(path) => path.display().to_string(),
-                            FileSource::S3(key) => format!("s3://{}", key),
+                            FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{}", key),
+                            FileSource::S3Verified(object) => format!("s3://{}", object.key),
                         };
                         
                         if let Some(cb) = &callbacks.on_file_sent {
@@ -299,62 +315,8 @@ pub async fn send_file(
                             }), ThreadsafeFunctionCallMode::NonBlocking);
                         }
                     }
-                    // Warning
-                    1 | 0x0107 | 0x0116 | 0xB000..=0xBFFF => {
-                        warn!(
-                            "Possible issue storing instance `{}` (status code {:04X}H)",
-                            storage_sop_instance_uid, status
-                        );
-                    }
-                    0xFF00 | 0xFF01 => {
-                        warn!(
-                            "Possible issue storing instance `{}`: status is pending (status code {:04X}H)",
-                            storage_sop_instance_uid, status
-                        );
-                    }
-                    0xFE00 => {
-                        error!(
-                            "Could not store instance `{}`: operation cancelled",
-                            storage_sop_instance_uid
-                        );
-                        if fail_first {
-                            let _ = scu.abort().await;
-                            std::process::exit(-2);
-                        }
-                    }
                     _ => {
-                        let elapsed = start_time.elapsed();
-                        error!(
-                            "Failed to store instance `{}` (status code {:04X}H)",
-                            storage_sop_instance_uid, status
-                        );
-                        
-                        // Increment failed count
-                        *failed_count.lock().await += 1;
-                        
-                        // Emit OnFileError event
-                        let file_path = match &file.source {
-                            FileSource::Local(path) => path.display().to_string(),
-                            FileSource::S3(key) => format!("s3://{}", key),
-                        };
-                        
-                        if let Some(cb) = &callbacks.on_file_error {
-                            cb.call(Ok(FileErrorEvent {
-                                message: format!("Failed to store file (status code {:04X}H)", status),
-                                data: Some(FileErrorData {
-                                    file: file_path,
-                                    error: format!("Status code {:04X}H", status),
-                                    sop_instance_uid: Some(storage_sop_instance_uid.to_string()),
-                                    sop_class_uid: Some(file.sop_class_uid.clone()),
-                                    file_transfer_syntax: Some(file.file_transfer_syntax.clone()),
-                                }),
-                            }), ThreadsafeFunctionCallMode::NonBlocking);
-                        }
-                        
-                        if fail_first {
-                            let _ = scu.abort().await;
-                            std::process::exit(-2);
-                        }
+                        return Err(Error::Transfer { message: format!("C-STORE returned status {status:04X}H") });
                     }
                 }
             }
@@ -366,9 +328,7 @@ pub async fn send_file(
             | pdu @ Pdu::ReleaseRQ
             | pdu @ Pdu::ReleaseRP
             | pdu @ Pdu::AbortRQ { .. } => {
-                error!("Unexpected SCP response: {:?}", pdu);
-                let _ = scu.abort().await;
-                std::process::exit(-2);
+                return Err(Error::Transfer { message: format!("Unexpected SCP response: {pdu:?}") });
             }
         }
     }
@@ -392,9 +352,10 @@ pub async fn inner(
     failed_count: Arc<Mutex<u32>>,
     throttle_delay_ms: u32,
     timeout_seconds: u32,
+    initial_message_id: u16,
 ) -> Result<(), Error>
 {
-    let mut message_id = 1;
+    let mut message_id = initial_message_id;
     loop {
         let file = {
             let mut files = d_files.lock().await;
@@ -404,6 +365,7 @@ pub async fn inner(
             Some(file) => file,
             None => break,
         };
+        tracing::info!(action = "file.start");
         let r: Result<_, Error> = check_presentation_contexts(
             &file,
             scu.presentation_contexts(),
@@ -415,7 +377,8 @@ pub async fn inner(
                 if verbose {
                     let source_display = match &file.source {
                         FileSource::Local(path) => path.display().to_string(),
-                        FileSource::S3(key) => format!("s3://{}", key),
+                        FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{}", key),
+                        FileSource::S3Verified(object) => format!("s3://{}", object.key),
                     };
                     debug!(
                         "{}: Selected presentation context: {:?}",
@@ -427,21 +390,46 @@ pub async fn inner(
                 file.ts_selected = Some(ts);
             }
             Err(e) => {
-                error!("{}", Report::from_error(e));
-                if fail_first {
-                    let _ = scu.abort().await;
-                    std::process::exit(-2);
+                tracing::warn!(action = "file.failed", error_code = crate::storescu::event_error_code(&e));
+                *failed_count.lock().await += 1;
+                if let Some(cb) = &callbacks.on_file_error {
+                    cb.call(Ok(FileErrorEvent { message: "No matching presentation context".into(), data: Some(FileErrorData {
+                        file: match &file.source { FileSource::Local(path) => path.display().to_string(), FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{key}"), FileSource::S3Verified(object) => format!("s3://{}", object.key) },
+                        error: e.to_string(), sop_instance_uid: Some(file.sop_instance_uid.clone()), sop_class_uid: Some(file.sop_class_uid.clone()), file_transfer_syntax: Some(file.file_transfer_syntax.clone()),
+                    }) }), ThreadsafeFunctionCallMode::NonBlocking);
                 }
+                if fail_first { return Err(e); }
+                continue;
             }
         }
-        scu = send_file(scu, file, s3_bucket.as_deref(), message_id, progress_bar, verbose, fail_first, callbacks, successful_count.clone(), failed_count.clone(), timeout_seconds).await?;
-        message_id += 1;
+        let file_error_data = FileErrorData {
+            file: match &file.source { FileSource::Local(path) => path.display().to_string(), FileSource::S3(key) | FileSource::S3Prefix(key) => format!("s3://{key}"), FileSource::S3Verified(object) => format!("s3://{}", object.key) },
+            error: String::new(), sop_instance_uid: Some(file.sop_instance_uid.clone()), sop_class_uid: Some(file.sop_class_uid.clone()), file_transfer_syntax: Some(file.file_transfer_syntax.clone()),
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(timeout_seconds as u64), send_file(scu, file, s3_bucket.as_deref(), message_id, progress_bar, verbose, callbacks, successful_count.clone())).await;
+        scu = match result {
+            Ok(Ok(scu)) => {
+                tracing::info!(action = "file.success");
+                scu
+            },
+            result => {
+                let e = match result { Ok(Err(e)) => e, Err(_) => Error::Transfer { message: format!("C-STORE timed out after {timeout_seconds} seconds") }, Ok(Ok(_)) => unreachable!() };
+                tracing::error!(action = "file.failed", error_code = crate::storescu::event_error_code(&e));
+                if let Some(cb) = &callbacks.on_file_error {
+                    cb.call(Ok(FileErrorEvent { message: "File transfer failed".into(), data: Some(FileErrorData { error: e.to_string(), ..file_error_data }) }), ThreadsafeFunctionCallMode::NonBlocking);
+                }
+                return Err(e);
+            }
+        };
+        message_id = message_id.wrapping_add(1);
         
         // Apply throttle delay if configured (rate limiting)
         if throttle_delay_ms > 0 {
             tokio::time::sleep(tokio::time::Duration::from_millis(throttle_delay_ms as u64)).await;
         }
     }
-    let _ = scu.release().await;
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_seconds as u64), scu.release()).await
+        .map_err(|_| Error::Transfer { message: "Association release timed out".into() })?
+        .map_err(Box::from).context(ScuSnafu)?;
     Ok(())
 }
