@@ -1,6 +1,6 @@
 {
   "name": "@nuxthealth/node-dicom",
-  "version": "0.3.0-beta.11",
+  "version": "0.3.0-beta.12",
   "type": "commonjs",
   "main": "index.js",
   "types": "index.d.ts",
@@ -28,21 +28,23 @@
     "index.mjs"
   ],
   "devDependencies": {
-    "@emnapi/core": "^1.10.0",
-    "@emnapi/runtime": "^1.10.0",
-    "@napi-rs/cli": "^3.6.2",
-    "@oxc-node/core": "^0.1.0",
+    "@aws-sdk/client-s3": "^3.1191.0",
+    "@emnapi/core": "^1.11.3",
+    "@emnapi/runtime": "^1.11.3",
+    "@napi-rs/cli": "^3.12.0",
+    "@oxc-node/core": "^1.0.4",
     "@taplo/cli": "^0.7.0",
-    "@tybys/wasm-util": "^0.10.1",
-    "ava": "^7.0.0",
-    "bumpp": "^11.0.1",
-    "chalk": "^5.6.2",
+    "@tybys/wasm-util": "^0.11.0",
+    "@types/node": "^26.6.12",
+    "ava": "^8.6.0",
+    "bumpp": "^12.3.0",
+    "chalk": "^6.0.1",
     "husky": "^9.1.7",
-    "lint-staged": "^16.4.0",
-    "npm-run-all2": "^8.0.4",
-    "oxlint": "^1.60.0",
-    "prettier": "^3.8.3",
-    "tinybench": "^6.0.0",
+    "lint-staged": "^17.7.0",
+    "npm-run-all2": "^9.1.0",
+    "oxlint": "^1.98.0",
+    "prettier": "^3.10.3",
+    "tinybench": "^6.2.5",
     "typescript": "^6.0.2"
   },
   "engines": {
@@ -68,9 +70,9 @@
     "bumpp": "bumpp"
   },
   "ava": {
-    "extensions": {
-      "ts": "module"
-    },
+    "extensions": [
+      "ts"
+    ],
     "timeout": "2m",
     "workerThreads": false,
     "environmentVariables": {
