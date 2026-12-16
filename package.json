@@ -1,6 +1,6 @@
 {
   "name": "@nuxthealth/node-dicom",
-  "version": "0.3.0-beta.14",
+  "version": "0.3.0-beta.15",
   "type": "commonjs",
   "main": "index.js",
   "types": "index.d.ts",
@@ -67,7 +67,8 @@
     "test": "ava",
     "universal": "napi universal",
     "version": "napi version",
-    "bumpp": "bumpp -x \"yarn napi version && git add npm/*/package.json\""
+    "release:sync-platform-versions": "yarn napi version && git add npm/*/package.json",
+    "bumpp": "bumpp -x \"yarn release:sync-platform-versions\""
   },
   "ava": {
     "extensions": [
