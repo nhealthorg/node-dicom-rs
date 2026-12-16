@@ -227,6 +227,8 @@ jobs:
           path: artifacts
       - name: Move artifacts
         run: yarn artifacts
+      - name: Sync npm package versions
+        run: yarn napi version
       - name: List packages
         run: ls -R ./npm
         shell: bash
