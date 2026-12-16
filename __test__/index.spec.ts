@@ -7,7 +7,7 @@ import {
   WadoManifestAdapter,
   WadoServer,
   WadoStorageType
-} from './../index'
+} from './../index.js'
 
 function listen(server, host = '127.0.0.1') {
   return new Promise((resolve, reject) => {

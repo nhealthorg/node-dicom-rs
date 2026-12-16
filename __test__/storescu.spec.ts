@@ -4,7 +4,7 @@ import { createConnection, createServer as createNetServer, type Server } from '
 import { readFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { CreateBucketCommand, DeleteBucketCommand, DeleteObjectCommand, DeleteObjectsCommand, ListObjectVersionsCommand, PutBucketVersioningCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { DicomServiceEvent, ResultStatus, StoreScu } from '../index'
+import { DicomServiceEvent, ResultStatus, StoreScu } from '../index.js'
 
 const fixture = './__test__/fixtures/test.dcm'
 
