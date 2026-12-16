@@ -67,7 +67,7 @@
     "test": "ava",
     "universal": "napi universal",
     "version": "napi version",
-    "bumpp": "bumpp"
+    "bumpp": "bumpp -x \"yarn napi version && git add npm/*/package.json\""
   },
   "ava": {
     "extensions": [

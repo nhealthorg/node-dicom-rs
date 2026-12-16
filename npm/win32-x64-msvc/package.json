@@ -1,6 +1,6 @@
 {
   "name": "@nuxthealth/node-dicom-win32-x64-msvc",
-  "version": "0.3.0-beta.13",
+  "version": "0.3.0-beta.14",
   "os": [
     "win32"
   ],
