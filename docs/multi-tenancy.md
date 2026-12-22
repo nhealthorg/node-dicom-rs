@@ -1,8 +1,8 @@
-# Multi-Tenant DICOM Ingestion
+# Multi-Tenant DICOM Services
 
-This guide describes how to route direct C-STORE pushes and C-MOVE sub-operations into project-specific storage using one or more `StoreScp` instances. The feature provides static project routing; it is not, by itself, an authentication or authorization boundary between tenants.
+This guide covers two distinct project-routing models: static AE-title routing for `StoreScp` ingestion and authenticated project-prefixed retrieval through WADO-RS. StoreSCP routing is not, by itself, an authentication or authorization boundary between tenants; WADO-RS uses JWT authorization and a project-scoped manifest.
 
-For individual API options, see the [StoreScp guide](./storescp.md) and [MoveScu guide](./movescu.md).
+For individual API options, see the [StoreScp guide](./storescp.md), [MoveScu guide](./movescu.md), and [WADO-RS guide](./wado-rs.md).
 
 ## Routing Model
 
@@ -164,3 +164,113 @@ Use separate project directories, buckets, or other storage boundaries appropria
 AE Titles are routing identifiers, not cryptographic identities. Calling AE allowlists and optional source-IP checks reduce accidental or unauthorized routing, but do not replace network controls or authenticated transport. Keep the DICOM listener on a trusted network and apply firewall rules. This API does not configure DICOM TLS.
 
 If the PACS cannot preserve the Move Originator AE Title, the shared C-MOVE route cannot reliably distinguish projects. Do not route those transfers to a default project; configure distinct receiver destinations or another server-side separation mechanism instead.
+
+## WADO-RS Multi-Tenancy
+
+WADO-RS uses a different tenant boundary from StoreSCP. A client selects the project in the URL, and a signed bearer token must authorize that same project. The WADO server then resolves DICOM UIDs only within that project's manifest. Project IDs can be aligned with the IDs used by StoreSCP, but the routing configuration and manifest are separate: storing an instance through StoreSCP does not automatically add it to the WADO manifest.
+
+| Concern | StoreSCP ingestion | WADO-RS retrieval |
+|---------|--------------------|-------------------|
+| Project selection | Called AE Title or Move Originator AE Title | `projectId` in `/wado/{projectId}/...` |
+| Access control | Static routes and optional AE allowlists | Signed JWT claims; optional required scope |
+| Project data mapping | `projectStorages` | Project-scoped manifest entries mapped to named S3 storage |
+
+### Configure the WADO Server
+
+Authenticated WADO mode requires S3 storage definitions, a manifest adapter, and JWT validation configuration. Every manifest entry must include its `projectId`, `storageId`, object key, and a non-empty S3 `versionId`. The project ID in the manifest is the tenant namespace; the same study, series, or instance UID may exist in another project's manifest without resolving to that project's object.
+
+```typescript
+import {
+  WadoJwtAlgorithm,
+  WadoManifestAdapter,
+  WadoServer,
+  WadoStorageType
+} from 'node-dicom-rs';
+
+const wado = new WadoServer(8043, {
+  storageType: WadoStorageType.S3,
+  manifest: {
+    adapter: WadoManifestAdapter.Sqlite,
+    sqlitePath: './data/wado-manifest.sqlite'
+  },
+  s3Storages: [
+    {
+      storageId: 'project-a-store',
+      config: {
+        bucket: 'project-a-dicom',
+        endpoint: 'https://s3.example.org',
+        accessKey: process.env.PROJECT_A_S3_ACCESS_KEY!,
+        secretKey: process.env.PROJECT_A_S3_SECRET_KEY!
+      }
+    },
+    {
+      storageId: 'project-b-store',
+      config: {
+        bucket: 'project-b-dicom',
+        endpoint: 'https://s3.example.org',
+        accessKey: process.env.PROJECT_B_S3_ACCESS_KEY!,
+        secretKey: process.env.PROJECT_B_S3_SECRET_KEY!
+      }
+    }
+  ],
+  auth: {
+    jwksUrl: 'https://identity.example.org/.well-known/jwks.json',
+    issuer: 'https://identity.example.org/',
+    audience: 'dicom-wado',
+    projectClaim: 'projects',
+    tokenTypeClaim: 'token_use',
+    tokenTypeValue: 'access',
+    scopeClaim: 'scope',
+    requiredScope: 'dicom.read',
+    allowedAlgorithms: [WadoJwtAlgorithm.RS256]
+  }
+});
+
+await wado.ingestManifest([
+  {
+    projectId: 'project-a',
+    studyInstanceUid: '1.2.3',
+    seriesInstanceUid: '1.2.3.4',
+    sopInstanceUid: '1.2.3.4.5',
+    object: {
+      storageId: 'project-a-store',
+      objectKey: 'opaque/object-a',
+      versionId: 'exact-s3-version'
+    }
+  },
+  {
+    projectId: 'project-b',
+    studyInstanceUid: '1.2.3',
+    seriesInstanceUid: '1.2.3.4',
+    sopInstanceUid: '1.2.3.4.5',
+    object: {
+      storageId: 'project-b-store',
+      objectKey: 'opaque/object-b',
+      versionId: 'another-exact-s3-version'
+    }
+  }
+]);
+
+wado.start();
+```
+
+In this example, both projects contain the same DICOM UIDs, but their manifest rows resolve to different storage entries. In production, keep S3 credentials, bucket names, object keys, and version IDs server-side. The JWT project claim may be a project ID or an array of project IDs; when `requiredScope` is configured, the token must also contain that scope. Project IDs in WADO paths are limited to ASCII letters, digits, dot, underscore, and hyphen.
+
+### Client Request and Authorization
+
+The viewer sends the access token to WADO and uses the selected project in the URL:
+
+```bash
+curl \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Accept: application/dicom+json' \
+  'https://dicom.example.org/wado/project-a/studies/1.2.3/series/1.2.3.4/instances/1.2.3.4.5/metadata'
+```
+
+The token must have a valid signature, issuer, audience, expiration, and configured token-type claim. WADO returns `401` for a missing or invalid token, `403` when a valid token does not authorize the URL project or required scope, and `404` when the project or requested resource is unavailable. JWKS refresh failures fail closed with `503`. Do not trust the URL project ID alone, and do not accept project selection from arbitrary headers, query parameters, or DICOM UIDs.
+
+### Project Controls and Deployment
+
+`WadoServer.getProjectManifestMetrics(projectId)` reports that project's manifest counts and enabled/readiness state. `setProjectEnabled(projectId, enabled)` controls whether new requests for the project are accepted; disabling it returns `404` for new requests and does not interrupt requests or streams already in progress. `getHealthStatus()` reports process liveness and service readiness. These are native `WadoServer` APIs, not HTTP endpoints. Project enablement is in-process state and must be restored by the application after a restart.
+
+For deployment, forward the original `/wado/{projectId}/...` path and `Authorization` header through the reverse proxy to a private WADO listener. Terminate TLS at the proxy, keep the listener on a trusted network, and configure explicit CORS origins for browser clients. Use PostgreSQL when WADO hosts need to share a manifest catalog. SQLite persists a local catalog across restarts; the Memory adapter is local to one process. See the [WADO-RS guide](./wado-rs.md) for all endpoints, configuration options, and response behavior.

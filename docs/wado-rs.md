@@ -7,7 +7,8 @@ WADO-RS (Web Access to DICOM Objects - RESTful Services) is a DICOMweb service f
 The WADO-RS server provides RESTful HTTP endpoints for retrieving DICOM objects and metadata. It supports:
 
 - Multiple storage backends (Filesystem, S3)
-- Content negotiation (DICOM, DICOM JSON, DICOM XML)
+- Multiple storage backends (Filesystem, S3)
+- Content negotiation (DICOM, DICOM JSON)
 - Pixel data transcoding
 - Frame-level retrieval
 - Metadata-only retrieval
@@ -17,8 +18,7 @@ The WADO-RS server provides RESTful HTTP endpoints for retrieving DICOM objects 
 Metadata endpoints return DICOM JSON with full eight-digit group/element tag
 keys, separate values for multi-valued attributes, numeric values and nested
 sequences. Pixel Data, Float Pixel Data and Double Float Pixel Data are omitted;
-retrieve pixel data through the frame or instance endpoints instead. Metadata
-parsing uses the downloaded bytes directly, without shared temporary files.
+retrieve pixel data through the frame or instance endpoints instead.
 
 ## Configuration
 
@@ -35,6 +35,20 @@ const config = {
         sqlitePath?: string,       // Required for Sqlite
         postgresUrl?: string       // Required for Postgres
     },
+    auth?: {                       // Enables project routes and JWT validation
+        jwksUrl: string,           // HTTPS JWKS endpoint; keys are cached
+        issuer: string,
+        audience: string,
+        tokenTypeClaim: string,
+        tokenTypeValue: string,
+        projectClaim?: string,     // Defaults to "projects"
+        scopeClaim?: string,
+        requiredScope?: string,
+        allowedAlgorithms?: WadoJwtAlgorithm[], // Defaults to ["RS256"]
+        jwksCacheSeconds?: number, // Defaults to 300
+        jwksTimeoutSeconds?: number, // Defaults to 5
+        clockSkewSeconds?: number // Defaults to 30
+    },
     bindAddress?: string,          // IP address (default: 0.0.0.0)
     
     // Feature toggles
@@ -47,37 +61,6 @@ const config = {
     // Transcoding options
     defaultTranscoding?: 'None' | 'JpegBaseline' | 'Jpeg2000' | 'Png' | 'Uncompressed',
     
-    // HTTP features
-    enableCors?: boolean,          // Enable CORS headers (default: false)
-    enableCompression?: boolean,   // Enable gzip compression (default: false)
-    
-    // Performance
-    maxConnections?: number,       // Maximum concurrent connections
-    
-    // Rendering
-    thumbnailOptions?: {
-        quality?: number,          // JPEG quality 1-100 (default: 90)
-        width?: number,            // Output width in pixels
-        height?: number,           // Output height in pixels
-        windowCenter?: number,     // Grayscale window center
-        windowWidth?: number,      // Grayscale window width
-    },
-    
-    // Logging
-    verbose?: boolean,             // Enable verbose logging (default: false)
-};
-```
-
-## Storage Backends
-
-### Filesystem Storage
-
-Files must be organized as: `{basePath}/{studyUID}/{seriesUID}/{instanceUID}.dcm`
-
-```javascript
-const config = {
-    storageType: 'Filesystem',
-    basePath: '/path/to/dicom/storage',
     verbose: true
 };
 
@@ -133,49 +116,100 @@ await wado.ingestManifest([
 wado.start();
 ```
 
-There is no separate begin/finish API: call `ingestManifest()` repeatedly with batches before `start()`. Every call upserts its batch; the first call has no special behavior, so importing a large catalog in batches works consistently. Existing rows in persistent SQLite or PostgreSQL catalogs are retained unless explicitly replaced. To discard an old catalog while importing in batches, pass `{ replaceAll: true }` on the first batch; that transaction clears the old catalog and inserts that batch, while later calls upsert normally. `start()` marks ingestion complete; while serving, calls may only apply incremental upserts. SQLite creates the database, parent directories, and schema automatically. PostgreSQL creates its `wado_manifest` table on first ingestion; provide `postgresUrl` using a PostgreSQL connection URL. Use a dedicated database or schema for each independent manifest scope because the adapter uses a fixed table name. Every database batch is transactional; validation or database errors roll it back. Duplicate study/series/instance UID tuples within a batch and unregistered `storageId` values are rejected. Memory publishes each batch as an atomic index snapshot; SQLite and PostgreSQL make each batch visible atomically.
+Call `ingestManifest()` with one or more batches before `start()`. Each batch upserts its entries. Existing persistent catalog entries are retained unless replaced explicitly. In legacy single-scope mode, `{ replaceAll: true }` replaces the complete catalog. In tenant mode, `{ replaceAll: true, projectId: 'project-a' }` replaces only that project's entries; replacement batches must contain entries for that project only, and an empty batch clears its manifest. After the server starts, ingestion supports incremental upserts only. SQLite creates its database and schema automatically; PostgreSQL requires a connection URL. Duplicate study/series/instance UID tuples within a batch and unregistered `storageId` values are rejected. A failed batch is not partially applied.
 
 Call `getManifestMetrics()` between batches to inspect the current catalog and import state:
 
 ```typescript
 const metrics = await wado.getManifestMetrics();
 console.log(metrics.studyCount, metrics.seriesCount, metrics.instanceCount);
+
+const projectMetrics = await wado.getProjectManifestMetrics('project-a');
+console.log(projectMetrics.studyCount, projectMetrics.seriesCount, projectMetrics.instanceCount);
+
+// Stop new requests for a project without stopping the shared WADO listener.
+wado.setProjectEnabled('project-a', false);
+
+const health = wado.getHealthStatus();
+console.log(health.live, health.ready);
 ```
 
-The returned counts reflect the current catalog after successful ingests, not the cumulative number of rows sent; `ingestBatchCount` counts successful calls. `manifestLoaded` becomes true after the first successful batch, and `started` becomes true after the server starts. The call waits for an active ingest to finish so all values describe a consistent snapshot. Database-backed adapters calculate catalog counts with an aggregate query, so avoid polling excessively often for very large catalogs.
+The returned counts reflect the current catalog after successful ingests, not the cumulative number of rows sent; `ingestBatchCount` counts successful calls. `manifestLoaded` becomes true after the first successful batch, and `started` becomes true after the server starts. The call waits for an active ingest to finish so all values describe a consistent snapshot.
 
-Study, series, and their metadata endpoints enumerate only matching entries in the selected manifest adapter. The composite primary key indexes study and series prefixes in SQLite and PostgreSQL; object data itself remains in S3 and is fetched only for requested instances. Instance, metadata, frame, bulkdata, rendered, and thumbnail endpoints all load through the same resolved object reference. Set `versionId` to pin an object; when omitted, the current object version is requested. An unavailable pinned version returns an error and is never retried without the version.
+`getProjectManifestMetrics(projectId)` returns counts scoped to that project and its `enabled`/`ready` state. Projects are enabled by default; project readiness additionally requires the server to be ready and at least one instance in that project's manifest. Disabling a project immediately rejects new requests with `404`, and re-enabling it restores access. Existing requests and response streams are not interrupted. `getHealthStatus()` reports process liveness and service readiness; readiness requires a loaded manifest and a successfully bound listener. These are `WadoServer` APIs, not HTTP endpoints. Project enablement is process-local and must be restored after a restart. Per-project batch history is not tracked.
 
-Each `WadoServer` instance has one manifest scope. To serve revisions that reuse the same DICOM UIDs, run a separate instance/scope for each authorized project or revision and have the authenticated application gateway route to the correct private listener. `bindAddress` can restrict the listener to loopback or another private interface; it defaults to `0.0.0.0` for backward compatibility. The service does not authenticate users itself, so do not expose a manifest-scoped listener publicly without an authorization gateway or equivalent network controls. Do not select project or revision based on untrusted client query parameters or headers.
+Study, series, and their metadata endpoints enumerate only matching entries in the selected project's manifest. DICOM UIDs are resolved within that project, so the same UID may exist in more than one project without sharing its manifest entry. Instance, metadata, frame, bulkdata, rendered, and thumbnail endpoints use the resolved object reference. Set `versionId` to pin an object; when omitted, the current object version is requested. An unavailable pinned version returns an error and is never retried without the version.
+
+### Multi-Tenant Access and Authorization
+
+Set `auth` to enable project-prefixed paths and local JWT validation. Auth mode requires S3 `s3Storages`, a manifest adapter, a valid `projectId` on every manifest row, and a non-empty S3 `versionId`. Existing unscoped paths are not served in this mode. The URL prefix is `/wado/{projectId}/studies/{studyUid}/...`; project IDs are limited to ASCII letters, digits, dot, underscore, and hyphen. Every request is resolved only against the manifest entries for the project in its URL. The JWT must have a valid signature, `iss`, `aud`, and `exp`; `nbf` is validated when present. Its configured token-type claim must match, and its project claim must contain the URL project ID as either a string or an array of strings. Optional scope validation accepts a whitespace-delimited string or string array. Missing/invalid tokens return `401`, valid tokens without the project or required scope return `403`, and missing DICOM resources return `404`.
+
+The service loads JWKS at startup and caches keys for `jwksCacheSeconds` (default 300). A previously unseen `kid` can trigger a refresh, limited to once every five seconds per server instance; individual WADO requests otherwise verify JWTs locally and do not call the identity provider. `jwksUrl` must use HTTPS. The default allowlist is `RS256`; supported asymmetric algorithms are configurable. JWKS refresh failures fail closed with `503`, and a failed initial JWKS load prevents the server from starting.
+
+```typescript
+import { WadoJwtAlgorithm, WadoManifestAdapter, WadoServer, WadoStorageType } from 'node-dicom-rs';
+
+const wado = new WadoServer(8043, {
+    storageType: WadoStorageType.S3,
+    manifest: {
+        adapter: WadoManifestAdapter.Postgres,
+        postgresUrl: process.env.WADO_MANIFEST_DATABASE_URL!
+    },
+    s3Storages: [
+        {
+            storageId: 'project-a-store',
+            config: {
+                bucket: 'project-a-dicom',
+                endpoint: 'https://s3.example.org',
+                accessKey: process.env.PROJECT_A_S3_ACCESS_KEY!,
+                secretKey: process.env.PROJECT_A_S3_SECRET_KEY!
+            }
+        },
+        {
+            storageId: 'project-b-store',
+            config: {
+                bucket: 'project-b-dicom',
+                endpoint: 'https://s3.example.org',
+                accessKey: process.env.PROJECT_B_S3_ACCESS_KEY!,
+                secretKey: process.env.PROJECT_B_S3_SECRET_KEY!
+            }
+        }
+    ],
+    auth: {
+        jwksUrl: 'https://identity.example.org/.well-known/jwks.json',
+        issuer: 'https://identity.example.org/',
+        audience: 'dicom-wado',
+        projectClaim: 'projects',
+        tokenTypeClaim: 'token_use',
+        tokenTypeValue: 'access',
+        scopeClaim: 'scope',
+        requiredScope: 'dicom.read',
+        allowedAlgorithms: [WadoJwtAlgorithm.RS256],
+        jwksCacheSeconds: 300
+    }
+});
+
+await wado.ingestManifest([
+    {
+        projectId: 'project-a',
+        studyInstanceUid: '1.2.3',
+        seriesInstanceUid: '1.2.3.4',
+        sopInstanceUid: '1.2.3.4.5',
+        object: {
+            storageId: 'project-a-store',
+            objectKey: 'opaque/object-a',
+            versionId: 'exact-s3-version'
+        }
+    }
+]);
+wado.start();
+```
+
+The viewer sends the bearer token directly to WADO. Caddy or Traefik should forward the original path and `Authorization` header to the private WADO listener; Nuxt/Nitro must not proxy DICOM responses. For example, Caddy's `reverse_proxy 127.0.0.1:8043` preserves the `/wado/{projectId}/...` path. Terminate TLS at the proxy, keep the WADO listener private, and set explicit `corsAllowedOrigins` if browser access is cross-origin. Authenticated WADO rejects wildcard CORS origins.
+
+Project IDs in URL paths are not authorization by themselves. Do not select a project from query parameters, arbitrary headers, S3 details, or DICOM UIDs. Keep S3 credentials, bucket names, object keys, and version IDs server-side.
 
 The client-facing WADO-RS URLs and media negotiation remain standard. Storage IDs, bucket details, credentials, object keys, and version IDs are server-side metadata and are not returned in WADO responses.
-
-#### Benchmarking
-
-The benchmark compares end-to-end instance, instance-metadata, series, and study retrieval against the same S3 bucket. Use UID-derived object keys so both modes resolve the same objects. Store a JSON file outside version control with this shape:
-
-```json
-{
-    "port": 18043,
-    "iterations": 20,
-    "s3Config": {
-        "bucket": "private-dicom",
-        "endpoint": "http://127.0.0.1:7070",
-        "accessKey": "...",
-        "secretKey": "..."
-    },
-    "entries": [
-        {
-            "studyInstanceUid": "1.2.3",
-            "seriesInstanceUid": "1.2.3.4",
-            "sopInstanceUid": "1.2.3.4.5",
-            "objectKey": "1.2.3/1.2.3.4/1.2.3.4.5.dcm"
-        }
-    ]
-}
-```
-
-Run `node playground/wado-s3-manifest-benchmark.mjs /path/to/benchmark-config.json`. The script reports median and p95 end-to-end latency; verbose WADO server output reports resolver/list lookup, S3 GET, and DICOM parse stages separately. Because the legacy path cannot pin an S3 version, omit `versionId` and keep the test objects unchanged for the duration of the comparison. Run against an otherwise idle S3-compatible service.
 
 ### S3 Storage
 
@@ -283,7 +317,7 @@ GET /studies/{studyUID}/series/{seriesUID}/metadata
 
 Returns DICOM JSON array with metadata for all instances.
 
-**Status:** Not yet implemented
+**Status:** Implemented
 
 ### Retrieve Frames
 
@@ -522,7 +556,7 @@ GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/thumbnail
 Accept: image/jpeg
 ```
 
-**Status:** Not yet implemented
+**Status:** Implemented
 
 ## Content Negotiation
 
@@ -639,45 +673,18 @@ console.log('Metadata:', metadata);
 server.stop();
 ```
 
-## Error Handling
+## HTTP Status Codes
 
-### 404 Not Found
-
-Returned when:
-- Resource does not exist
-- Feature is disabled via configuration
-
-```json
-{
-  "error": "Not found"
-}
-```
-
-### 501 Not Implemented
-
-Returned for endpoints not yet implemented:
-
-```json
-{
-  "error": "Study retrieval not yet implemented",
-  "studyUID": "1.2.3",
-  "note": "This requires scanning storage for all series/instances in the study"
-}
-```
-
-### 400 Bad Request
-
-Returned for invalid requests or configuration errors.
+- `400 Bad Request`: invalid request parameters.
+- `401 Unauthorized`: missing or invalid bearer token.
+- `403 Forbidden`: valid token without access to the requested project or scope.
+- `404 Not Found`: project or DICOM resource is unavailable, or a project is disabled.
+- `406 Not Acceptable`: no supported representation matches the `Accept` header.
+- `500 Internal Server Error`: retrieval or rendering failed.
+- `501 Not Implemented`: requested representation is not implemented, such as DICOM XML.
+- `503 Service Unavailable`: authorization keys could not be refreshed.
 
 ## Performance Considerations
-
-### Thread Pool
-
-WADO-RS file I/O uses the Node.js libuv thread pool (default: 4 threads). For high-throughput scenarios, increase the thread pool:
-
-```bash
-UV_THREADPOOL_SIZE=16 node server.js
-```
 
 ### Storage Backend
 
@@ -688,107 +695,25 @@ UV_THREADPOOL_SIZE=16 node server.js
 
 Consider implementing caching at the application level for frequently accessed instances.
 
-### Load Balancing
+### Multiple Instances
 
-WADO-RS is stateless and can be load balanced across multiple instances.
+Persistent manifest adapters allow instances to share the same catalog. The
+Memory adapter is local to one server process and does not synchronize changes
+between instances.
 
-## Integration with Nuxt/Nitro
+## Deployment Topology
 
-The WADO-RS server runs on a separate port but can be integrated with Nuxt/Nitro:
+Route viewer requests through a reverse proxy to a private WADO listener. Keep
+the original project-prefixed path and `Authorization` header intact.
 
-```javascript
-// server/api/dicom/wado.ts
-import { WadoServer } from 'node-dicom-rs';
-
-let wadoServer: WadoServer | null = null;
-
-export default defineEventHandler(async (event) => {
-    // Start WADO server on first request
-    if (!wadoServer) {
-        wadoServer = new WadoServer(8043, {
-            storageType: 'Filesystem',
-            basePath: './storage/dicom'
-        });
-        wadoServer.start();
-    }
-    
-    // Proxy requests to WADO server or return info
-    return {
-        wadoUrl: 'http://localhost:8043',
-        status: 'running'
-    };
-});
+```text
+Viewer or client -> reverse proxy -> WADO-RS API -> manifest and object storage
 ```
 
-## Architecture
-
-The WADO-RS server architecture:
-
-```
-┌─────────────────┐
-│   Node.js App   │
-│  (Nuxt/Nitro)   │
-└────────┬────────┘
-         │
-         │ Start/Stop
-         ▼
-┌─────────────────┐
-│  WADO-RS Server │
-│   (Rust/Warp)   │
-└────────┬────────┘
-         │
-         ├─────────────┐
-         │             │
-         ▼             ▼
-┌─────────────┐  ┌──────────┐
-│ Filesystem  │  │    S3    │
-│   Storage   │  │ Storage  │
-└─────────────┘  └──────────┘
-```
-
-**Key Points:**
-- Warp HTTP server runs on Tokio thread pool (separate from Node.js event loop)
-- File I/O uses libuv thread pool (shared with Node.js)
-- DICOM parsing happens in Rust (high performance)
-- Minimal overhead for serving files
-
-## Roadmap
-
-### Implemented ✅
-
-- [x] Basic instance retrieval - GET /studies/{uid}/series/{uid}/instances/{uid}
-- [x] Instance metadata retrieval - GET .../instances/{uid}/metadata
-- [x] Study metadata retrieval - GET /studies/{uid}/metadata
-- [x] Series metadata retrieval - GET /studies/{uid}/series/{uid}/metadata
-- [x] Content negotiation (Accept header handling)
-- [x] DICOM format (application/dicom)
-- [x] DICOM JSON format (application/dicom+json)
-- [x] Filesystem storage backend with hierarchical file organization
-- [x] S3 storage backend (S3-compatible object storage)
-- [x] Frame extraction and retrieval - GET .../instances/{uid}/frames/{frameList}
-- [x] Rendered endpoint with windowing - GET .../instances/{uid}/rendered
-- [x] Selected-frame rendered endpoint - GET .../instances/{uid}/frames/{frame}/rendered
-- [x] Thumbnail endpoint - GET .../instances/{uid}/thumbnail
-- [x] Image rendering with automatic VOI LUT support
-- [x] Custom windowing parameters (window center/width)
-- [x] Viewport transformation (resizing with aspect ratio)
-- [x] Quality control for JPEG compression
-- [x] Bulkdata retrieval - GET .../instances/{uid}/bulkdata/{attributePath}
-- [x] Query parameter support (viewport, quality, window)
-- [x] Feature flags for endpoint control
-- [x] CORS support with configurable origins
-
-### Planned 🔄
-
-- [ ] Study/series retrieval with multipart responses (scans entire storage)
-- [ ] Pixel data transcoding (JPEG/JPEG2000/PNG conversion)
-- [ ] Compression support (gzip for responses)
-- [ ] DICOM XML format (application/dicom+xml)
-- [ ] ETag/caching support
-- [ ] Proper HTTP caching headers
-- [ ] Streaming responses for large files
-- [ ] Authentication and authorization
-
+- Send bearer tokens directly to WADO; do not proxy DICOM response bodies through an application server.
+- Terminate TLS at the reverse proxy and restrict the WADO listener to trusted network traffic.
+- For authenticated browser access, configure explicit CORS origins.
+- Use a persistent manifest adapter when multiple server instances must share the same project catalog.
 ## References
 
 - [DICOM Part 18 - Web Services](http://dicom.nema.org/medical/dicom/current/output/html/part18.html)

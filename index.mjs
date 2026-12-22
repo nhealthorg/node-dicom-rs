@@ -32,6 +32,7 @@ export const {
   StoreScuEvent,
   TagScope,
   TransferSyntaxMode,
+  WadoJwtAlgorithm,
   WadoMediaType,
   WadoStorageType,
   WadoTranscoding,

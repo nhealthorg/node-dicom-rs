@@ -1598,7 +1598,7 @@ export declare class StoreScu {
    * ```
    */
   addFile(path: string): void
-  /** Add a version-pinned S3 object with an expected size and SHA-256 digest. */
+  /** Add an S3 object with optional version pinning, size, and SHA-256 checks. */
   addS3File(file: StoreScuS3File): void
   /** * Add all DICOM files from a folder to the transfer queue.
    *
@@ -1774,6 +1774,12 @@ export declare class WadoServer {
   ingestManifest(entries: Array<WadoManifestEntry>, options?: WadoManifestIngestOptions | undefined | null): Promise<void>
   /** Get current manifest counts and ingestion state. */
   getManifestMetrics(): Promise<WadoManifestMetrics>
+  /** Get current manifest counts for one project. */
+  getProjectManifestMetrics(projectId: string): Promise<WadoProjectManifestMetrics>
+  /** Enable or disable new WADO requests for one project. */
+  setProjectEnabled(projectId: string, enabled: boolean): void
+  /** Get process liveness and WADO service readiness. */
+  getHealthStatus(): WadoHealthStatus
   /** Start the WADO-RS server */
   start(): void
   /** Stop the WADO-RS server */
@@ -2852,9 +2858,9 @@ export interface ScpEventDetails {
   calledAeTitle?: string
   /** Calling AE title of the remote peer */
   callingAeTitle?: string
-  /** Move Originator AE title on a C-MOVE sub-operation */
+  /** Move Originator AE title for C-MOVE sub-operations */
   moveOriginatorAeTitle?: string
-  /** Move Originator Message ID on a C-MOVE sub-operation */
+  /** Move Originator Message ID for C-MOVE sub-operations */
   moveOriginatorMessageId?: number
 }
 
@@ -3092,7 +3098,7 @@ export declare const enum StoreScpEvent {
 export interface StoreScpOptions {
   /** Enable verbose logging (default: false) */
   verbose?: boolean
-  /** @deprecated Use calledAeTitle */
+  /** Deprecated alias for calledAeTitle */
   callingAeTitle?: string
   /** Called AE title for the shared/global route (default: "STORE-SCP") */
   calledAeTitle?: string
@@ -3100,7 +3106,7 @@ export interface StoreScpOptions {
   projectAeRoutes?: Array<StoreScpProjectAeRoute>
   /** Project-specific Move Originator AE routes for C-MOVE sub-operations */
   projectMoveAeRoutes?: Array<StoreScpProjectMoveAeRoute>
-  /** Per-project filesystem or S3 storage configurations */
+  /** Storage configurations indexed by projectId */
   projectStorages?: Array<StoreScpProjectStorage>
   /** PACS Calling AE titles allowed on inbound C-STORE associations to the global C-MOVE route */
   moveCallingAeTitles?: Array<string>
@@ -3138,13 +3144,6 @@ export interface StoreScpOptions {
   extractCustomTags?: Array<CustomTag>
 }
 
-export interface StoreScpProjectStorage {
-  projectId: string
-  storageBackend?: StorageBackendType
-  s3Config?: S3Config
-  outDir?: string
-}
-
 export interface StoreScpProjectAeRoute {
   calledAeTitle: string
   projectId: string
@@ -3155,6 +3154,13 @@ export interface StoreScpProjectMoveAeRoute {
   moveOriginatorAeTitle: string
   projectId: string
   allowedCallingAeTitles?: Array<string>
+}
+
+export interface StoreScpProjectStorage {
+  projectId: string
+  storageBackend?: StorageBackendType
+  s3Config?: S3Config
+  outDir?: string
 }
 
 /** * Events emitted by the DICOM C-STORE SCU client during file transfer operations.
@@ -3374,6 +3380,46 @@ export declare const enum TransferSyntaxMode {
   Custom = 'Custom',
 }
 
+/** JWT authorization for project-prefixed WADO endpoints. */
+export interface WadoAuthConfig {
+  /** HTTPS endpoint returning the trusted JSON Web Key Set. */
+  jwksUrl: string
+  /** Exact JWT issuer (`iss`) accepted by this service. */
+  issuer: string
+  /** Exact WADO audience (`aud`) required in access tokens. */
+  audience: string
+  /** Claim containing authorized project IDs as an array of strings; defaults to `projects`. */
+  projectClaim?: string
+  /** Claim identifying the token type, for example `token_use`. */
+  tokenTypeClaim: string
+  /** Required value for `tokenTypeClaim`, for example `wado`. */
+  tokenTypeValue: string
+  /** Optional claim containing a required scope. */
+  scopeClaim?: string
+  /** Optional scope required for WADO retrieval, such as `dicom.read`. */
+  requiredScope?: string
+  /** Asymmetric signing algorithms accepted; defaults to `RS256`. */
+  allowedAlgorithms?: Array<WadoJwtAlgorithm>
+  /** JWKS cache duration in seconds (default: 300). */
+  jwksCacheSeconds?: number
+  /** JWKS connection/request timeout in seconds (default: 5). */
+  jwksTimeoutSeconds?: number
+  /** Clock skew allowed for `exp` and `nbf` validation in seconds (default: 30). */
+  clockSkewSeconds?: number
+}
+
+/** Asymmetric JWT signing algorithms supported by WADO authorization. */
+export declare const enum WadoJwtAlgorithm {
+  RS256 = 'RS256',
+  RS384 = 'RS384',
+  RS512 = 'RS512',
+  PS256 = 'PS256',
+  PS384 = 'PS384',
+  PS512 = 'PS512',
+  ES256 = 'ES256',
+  ES384 = 'ES384',
+}
+
 /** Manifest storage adapter for resolver mode */
 export declare const enum WadoManifestAdapter {
   /** Keep the full manifest in process memory */
@@ -3395,6 +3441,8 @@ export interface WadoManifestConfig {
 
 /** Maps standard DICOM UIDs to one trusted server-side object reference. */
 export interface WadoManifestEntry {
+  /** Project namespace for this DICOM instance; omitted for legacy single-project manifests. */
+  projectId?: string
   studyInstanceUid: string
   seriesInstanceUid: string
   sopInstanceUid: string
@@ -3405,6 +3453,8 @@ export interface WadoManifestEntry {
 export interface WadoManifestIngestOptions {
   /** Replace the complete catalog and delete entries absent from this batch */
   replaceAll?: boolean
+  /** Project namespace to replace atomically when replaceAll is true. */
+  projectId?: string
 }
 
 /** Current manifest catalog counts and ingestion state. */
@@ -3413,6 +3463,24 @@ export interface WadoManifestMetrics {
   seriesCount: number
   instanceCount: number
   ingestBatchCount: number
+  manifestLoaded: boolean
+  started: boolean
+}
+
+/** Current manifest catalog counts for one project. */
+export interface WadoProjectManifestMetrics {
+  projectId: string
+  studyCount: number
+  seriesCount: number
+  instanceCount: number
+  enabled: boolean
+  ready: boolean
+}
+
+/** WADO process liveness and service readiness. */
+export interface WadoHealthStatus {
+  live: boolean
+  ready: boolean
   manifestLoaded: boolean
   started: boolean
 }
@@ -3469,6 +3537,8 @@ export interface WadoServerConfig {
   s3Storages?: Array<WadoS3Storage>
   /** Manifest adapter configuration; defaults to Memory when s3Storages is provided */
   manifest?: WadoManifestConfig
+  /** Enable project-scoped routes and JWT authorization when configured. */
+  auth?: WadoAuthConfig
   /** Interface address to bind to (default: "0.0.0.0") */
   bindAddress?: string
   /** Enable metadata endpoint (GET .../metadata) */

@@ -1,27 +1,37 @@
 use bytes::Bytes;
+use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse};
+use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Postgres, QueryBuilder};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::Deref;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
-use warp::{http::StatusCode, reply::Response, Filter, Reply};
+use warp::{http::StatusCode, reply::Response, Filter, Rejection, Reply};
 
+use super::wado_manifest::{
+  validate_manifest_entry, PostgresManifestDb, SqliteManifestDb,
+};
 use crate::utils::S3Config;
+
+#[cfg(test)]
+use super::wado_manifest::{
+  ingest_test_manifest as ingest_sqlite_manifest,
+  ingest_test_manifest_for_project as ingest_sqlite_manifest_for_project,
+};
 
 lazy_static::lazy_static! {
     static ref WADO_RUNTIME: Runtime = Runtime::new().unwrap();
 }
+
+const JWKS_UNKNOWN_KID_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 // Custom error type for warp rejections
 #[derive(Debug)]
@@ -30,6 +40,37 @@ struct WadoError {
 }
 
 impl warp::reject::Reject for WadoError {}
+
+#[derive(Debug)]
+struct WadoAuthFailure {
+  status: StatusCode,
+  message: &'static str,
+}
+
+impl warp::reject::Reject for WadoAuthFailure {}
+
+impl WadoAuthFailure {
+  fn unauthorized() -> Self {
+    Self {
+      status: StatusCode::UNAUTHORIZED,
+      message: "A valid WADO access token is required",
+    }
+  }
+
+  fn forbidden() -> Self {
+    Self {
+      status: StatusCode::FORBIDDEN,
+      message: "The token is not authorized for this project",
+    }
+  }
+
+  fn unavailable() -> Self {
+    Self {
+      status: StatusCode::SERVICE_UNAVAILABLE,
+      message: "WADO authorization keys are temporarily unavailable",
+    }
+  }
+}
 
 /// Storage backend type for WADO-RS
 #[napi(string_enum)]
@@ -98,6 +139,347 @@ pub struct WadoManifestConfig {
 pub struct WadoManifestIngestOptions {
   /// Replace the complete catalog and delete entries absent from this batch
   pub replace_all: Option<bool>,
+  /// Project namespace to replace atomically when replaceAll is true.
+  pub project_id: Option<String>,
+}
+
+/// JWT authorization for project-prefixed WADO endpoints.
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WadoAuthConfig {
+  /// HTTPS endpoint returning the trusted JSON Web Key Set.
+  pub jwks_url: String,
+  /// Exact JWT issuer (`iss`) accepted by this service.
+  pub issuer: String,
+  /// Exact WADO audience (`aud`) required in access tokens.
+  pub audience: String,
+  /// Claim containing authorized project IDs as an array of strings; defaults to `projects`.
+  pub project_claim: Option<String>,
+  /// Claim identifying the token type, for example `token_use`.
+  pub token_type_claim: String,
+  /// Required value for `tokenTypeClaim`, for example `wado`.
+  pub token_type_value: String,
+  /// Optional claim containing a required scope.
+  pub scope_claim: Option<String>,
+  /// Optional scope required for WADO retrieval, such as `dicom.read`.
+  pub required_scope: Option<String>,
+  /// Asymmetric signing algorithms accepted; defaults to `RS256`.
+  pub allowed_algorithms: Option<Vec<WadoJwtAlgorithm>>,
+  /// JWKS cache duration in seconds (default: 300).
+  pub jwks_cache_seconds: Option<u32>,
+  /// JWKS connection/request timeout in seconds (default: 5).
+  pub jwks_timeout_seconds: Option<u32>,
+  /// Clock skew allowed for `exp` and `nbf` validation in seconds (default: 30).
+  pub clock_skew_seconds: Option<u32>,
+}
+
+/// Asymmetric JWT signing algorithms supported by WADO authorization.
+#[napi(string_enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WadoJwtAlgorithm {
+  RS256,
+  RS384,
+  RS512,
+  PS256,
+  PS384,
+  PS512,
+  ES256,
+  ES384,
+}
+
+impl WadoJwtAlgorithm {
+  fn algorithm(self) -> Algorithm {
+    match self {
+      Self::RS256 => Algorithm::RS256,
+      Self::RS384 => Algorithm::RS384,
+      Self::RS512 => Algorithm::RS512,
+      Self::PS256 => Algorithm::PS256,
+      Self::PS384 => Algorithm::PS384,
+      Self::PS512 => Algorithm::PS512,
+      Self::ES256 => Algorithm::ES256,
+      Self::ES384 => Algorithm::ES384,
+    }
+  }
+
+  fn jwk_algorithm(self) -> KeyAlgorithm {
+    match self {
+      Self::RS256 => KeyAlgorithm::RS256,
+      Self::RS384 => KeyAlgorithm::RS384,
+      Self::RS512 => KeyAlgorithm::RS512,
+      Self::PS256 => KeyAlgorithm::PS256,
+      Self::PS384 => KeyAlgorithm::PS384,
+      Self::PS512 => KeyAlgorithm::PS512,
+      Self::ES256 => KeyAlgorithm::ES256,
+      Self::ES384 => KeyAlgorithm::ES384,
+    }
+  }
+}
+
+impl WadoAuthConfig {
+  fn algorithms(&self) -> Vec<WadoJwtAlgorithm> {
+    self
+      .allowed_algorithms
+      .clone()
+      .filter(|algorithms| !algorithms.is_empty())
+      .unwrap_or_else(|| vec![WadoJwtAlgorithm::RS256])
+  }
+
+  fn validate(&self) -> std::result::Result<(), &'static str> {
+    if self.jwks_url.trim().is_empty()
+      || self.issuer.trim().is_empty()
+      || self.audience.trim().is_empty()
+      || self.token_type_claim.trim().is_empty()
+      || self.token_type_value.trim().is_empty()
+    {
+      return Err("auth requires jwksUrl, issuer, audience, tokenTypeClaim, and tokenTypeValue");
+    }
+    let url = reqwest::Url::parse(&self.jwks_url).map_err(|_| "auth.jwksUrl must be a valid HTTPS URL")?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+      return Err("auth.jwksUrl must be a valid HTTPS URL");
+    }
+    if self.allowed_algorithms.as_ref().is_some_and(Vec::is_empty) {
+      return Err("auth.allowedAlgorithms must contain at least one algorithm");
+    }
+    if self.required_scope.is_some() != self.scope_claim.is_some() {
+      return Err("auth.scopeClaim and auth.requiredScope must be configured together");
+    }
+    if self
+      .project_claim
+      .as_deref()
+      .unwrap_or("projects")
+      .trim()
+      .is_empty()
+    {
+      return Err("auth.projectClaim must not be empty");
+    }
+    Ok(())
+  }
+}
+
+struct WadoJwksCache {
+  keys_by_id: HashMap<String, Option<Jwk>>,
+  refreshed_at: Instant,
+}
+
+fn should_refresh_jwks(
+  cache: Option<&WadoJwksCache>,
+  kid: &str,
+  cache_seconds: u64,
+) -> bool {
+  let Some(cache) = cache else {
+    return true;
+  };
+  let age = cache.refreshed_at.elapsed();
+  age >= Duration::from_secs(cache_seconds)
+    || (!cache.keys_by_id.contains_key(kid) && age >= JWKS_UNKNOWN_KID_REFRESH_INTERVAL)
+}
+
+struct WadoJwtVerifier {
+  config: WadoAuthConfig,
+  algorithms: Vec<WadoJwtAlgorithm>,
+  client: reqwest::Client,
+  cache: tokio::sync::RwLock<Option<WadoJwksCache>>,
+  refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl WadoJwtVerifier {
+  fn new(config: WadoAuthConfig) -> std::result::Result<Self, String> {
+    config.validate().map_err(str::to_string)?;
+    let timeout = Duration::from_secs(u64::from(config.jwks_timeout_seconds.unwrap_or(5).max(1)));
+    let client = reqwest::Client::builder()
+      .https_only(true)
+      .redirect(reqwest::redirect::Policy::none())
+      .timeout(timeout)
+      .build()
+      .map_err(|_| "Could not configure JWKS client".to_string())?;
+    Ok(Self {
+      algorithms: config.algorithms(),
+      config,
+      client,
+      cache: tokio::sync::RwLock::new(None),
+      refresh_lock: tokio::sync::Mutex::new(()),
+    })
+  }
+
+  async fn refresh(&self) -> std::result::Result<(), WadoAuthFailure> {
+    let response = self
+      .client
+      .get(&self.config.jwks_url)
+      .send()
+      .await
+      .and_then(reqwest::Response::error_for_status)
+      .map_err(|_| WadoAuthFailure::unavailable())?;
+    if response
+      .content_length()
+      .is_some_and(|content_length| content_length > 4 * 1024 * 1024)
+    {
+      return Err(WadoAuthFailure::unavailable());
+    }
+    let body = response
+      .bytes()
+      .await
+      .map_err(|_| WadoAuthFailure::unavailable())?;
+    if body.len() > 4 * 1024 * 1024 {
+      return Err(WadoAuthFailure::unavailable());
+    }
+    let jwks: JwkSet = serde_json::from_slice(&body).map_err(|_| WadoAuthFailure::unavailable())?;
+    if jwks.keys.is_empty() {
+      return Err(WadoAuthFailure::unavailable());
+    }
+    let mut keys_by_id = HashMap::new();
+    for jwk in jwks.keys {
+      if let Some(kid) = jwk.common.key_id.clone() {
+        keys_by_id
+          .entry(kid)
+          .and_modify(|key: &mut Option<Jwk>| *key = None)
+          .or_insert(Some(jwk));
+      }
+    }
+    *self.cache.write().await = Some(WadoJwksCache {
+      keys_by_id,
+      refreshed_at: Instant::now(),
+    });
+    Ok(())
+  }
+
+  async fn key_for(
+    &self,
+    kid: &str,
+    algorithm: WadoJwtAlgorithm,
+  ) -> std::result::Result<DecodingKey, WadoAuthFailure> {
+    let cache_seconds = u64::from(self.config.jwks_cache_seconds.unwrap_or(300).max(1));
+    let must_refresh = should_refresh_jwks(self.cache.read().await.as_ref(), kid, cache_seconds);
+    if must_refresh {
+      let _refresh_guard = self.refresh_lock.lock().await;
+      let still_needs_refresh =
+        should_refresh_jwks(self.cache.read().await.as_ref(), kid, cache_seconds);
+      if still_needs_refresh {
+        self.refresh().await?;
+      }
+    }
+
+    let cache = self.cache.read().await;
+    let jwk = cache
+      .as_ref()
+      .and_then(|cache| cache.keys_by_id.get(kid))
+      .and_then(Option::as_ref)
+      .ok_or_else(WadoAuthFailure::unauthorized)?;
+    validate_jwk(jwk, algorithm).map_err(|_| WadoAuthFailure::unauthorized())?;
+    DecodingKey::from_jwk(jwk).map_err(|_| WadoAuthFailure::unauthorized())
+  }
+
+  async fn authorize(
+    &self,
+    project_id: &str,
+    authorization: Option<&str>,
+  ) -> std::result::Result<(), WadoAuthFailure> {
+    let token = authorization
+      .and_then(|header| header.split_once(' '))
+      .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer") && !token.trim().is_empty())
+      .map(|(_, token)| token.trim())
+      .ok_or_else(WadoAuthFailure::unauthorized)?;
+    let header = decode_header(token).map_err(|_| WadoAuthFailure::unauthorized())?;
+    let algorithm = self
+      .algorithms
+      .iter()
+      .copied()
+      .find(|algorithm| algorithm.algorithm() == header.alg)
+      .ok_or_else(WadoAuthFailure::unauthorized)?;
+    let kid = header.kid.as_deref().filter(|kid| !kid.is_empty()).ok_or_else(WadoAuthFailure::unauthorized)?;
+    let key = self.key_for(kid, algorithm).await?;
+    let mut validation = Validation::new(algorithm.algorithm());
+    validation.set_issuer(&[self.config.issuer.as_str()]);
+    validation.set_audience(&[self.config.audience.as_str()]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+    validation.validate_nbf = true;
+    validation.leeway = u64::from(self.config.clock_skew_seconds.unwrap_or(30));
+    let claims = decode::<Value>(token, &key, &validation)
+      .map_err(|_| WadoAuthFailure::unauthorized())?
+      .claims;
+
+    self.authorize_claims(&claims, project_id)
+  }
+
+  fn authorize_claims(
+    &self,
+    claims: &Value,
+    project_id: &str,
+  ) -> std::result::Result<(), WadoAuthFailure> {
+    if claims.get(&self.config.token_type_claim).and_then(Value::as_str)
+      != Some(self.config.token_type_value.as_str())
+    {
+      return Err(WadoAuthFailure::unauthorized());
+    }
+    let project_claim = self.config.project_claim.as_deref().unwrap_or("projects");
+    let has_project = match claims.get(project_claim) {
+      Some(Value::String(value)) => value == project_id,
+      Some(Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(project_id)),
+      _ => false,
+    };
+    if !has_project {
+      return Err(WadoAuthFailure::forbidden());
+    }
+    if let (Some(claim), Some(required_scope)) = (
+      self.config.scope_claim.as_deref(),
+      self.config.required_scope.as_deref(),
+    ) {
+      let has_scope = match claims.get(claim) {
+        Some(Value::String(value)) => value.split_ascii_whitespace().any(|scope| scope == required_scope),
+        Some(Value::Array(values)) => values.iter().any(|value| value.as_str() == Some(required_scope)),
+        _ => false,
+      };
+      if !has_scope {
+        return Err(WadoAuthFailure::forbidden());
+      }
+    }
+    Ok(())
+  }
+}
+
+fn validate_jwk(jwk: &Jwk, algorithm: WadoJwtAlgorithm) -> std::result::Result<(), ()> {
+  if jwk.common.public_key_use.as_ref().is_some_and(|usage| *usage != PublicKeyUse::Signature)
+    || jwk.common.key_operations.as_ref().is_some_and(|operations| !operations.contains(&KeyOperations::Verify))
+    || jwk.common.key_algorithm.is_some_and(|key_algorithm| key_algorithm != algorithm.jwk_algorithm())
+  {
+    return Err(());
+  }
+  match (&jwk.algorithm, algorithm) {
+    (AlgorithmParameters::RSA(_), WadoJwtAlgorithm::RS256 | WadoJwtAlgorithm::RS384 | WadoJwtAlgorithm::RS512 | WadoJwtAlgorithm::PS256 | WadoJwtAlgorithm::PS384 | WadoJwtAlgorithm::PS512) => Ok(()),
+    (AlgorithmParameters::EllipticCurve(params), WadoJwtAlgorithm::ES256) if params.curve == EllipticCurve::P256 => Ok(()),
+    (AlgorithmParameters::EllipticCurve(params), WadoJwtAlgorithm::ES384) if params.curve == EllipticCurve::P384 => Ok(()),
+    _ => Err(()),
+  }
+}
+
+fn is_valid_project_id(project_id: &str) -> bool {
+  !project_id.is_empty()
+    && project_id.len() <= 128
+    && project_id
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn validate_tenant_manifest_entries(
+  entries: &[WadoManifestEntry],
+) -> std::result::Result<(), &'static str> {
+  for entry in entries {
+    if entry
+      .project_id
+      .as_deref()
+      .map_or(true, |project_id| !is_valid_project_id(project_id))
+    {
+      return Err("Every manifest entry requires a valid projectId when auth is enabled");
+    }
+    if entry
+      .object
+      .version_id
+      .as_deref()
+      .map_or(true, |version_id| version_id.is_empty())
+    {
+      return Err("Every manifest entry requires a versionId when auth is enabled");
+    }
+  }
+  Ok(())
 }
 
 /// Current manifest catalog counts and ingestion state.
@@ -108,6 +490,28 @@ pub struct WadoManifestMetrics {
   pub series_count: f64,
   pub instance_count: f64,
   pub ingest_batch_count: f64,
+  pub manifest_loaded: bool,
+  pub started: bool,
+}
+
+/// Current manifest catalog counts for one project.
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WadoProjectManifestMetrics {
+  pub project_id: String,
+  pub study_count: f64,
+  pub series_count: f64,
+  pub instance_count: f64,
+  pub enabled: bool,
+  pub ready: bool,
+}
+
+/// WADO process liveness and service readiness.
+#[napi(object)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WadoHealthStatus {
+  pub live: bool,
+  pub ready: bool,
   pub manifest_loaded: bool,
   pub started: bool,
 }
@@ -147,6 +551,9 @@ pub struct WadoServerConfig {
 
   /// Manifest adapter configuration; defaults to Memory when s3Storages is provided
   pub manifest: Option<WadoManifestConfig>,
+
+  /// Enable project-scoped routes and JWT authorization when configured.
+  pub auth: Option<WadoAuthConfig>,
 
   /// Interface address to bind to (default: "0.0.0.0")
   pub bind_address: Option<String>,
@@ -212,19 +619,22 @@ pub struct WadoObjectReference {
 #[napi(object)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WadoManifestEntry {
+  /// Project namespace for this DICOM instance; omitted for legacy single-project manifests.
+  pub project_id: Option<String>,
   pub study_instance_uid: String,
   pub series_instance_uid: String,
   pub sop_instance_uid: String,
   pub object: WadoObjectReference,
 }
 
-type WadoInstanceKey = (String, String, String);
+pub(super) type WadoInstanceKey = (String, String, String);
+type WadoManifestKey = (String, WadoInstanceKey);
 
 #[derive(Debug, Default, Clone)]
 struct WadoManifestIndex {
-  instances: HashMap<WadoInstanceKey, WadoObjectReference>,
-  by_study: HashMap<String, Vec<WadoInstanceKey>>,
-  by_series: HashMap<(String, String), Vec<WadoInstanceKey>>,
+  instances: HashMap<WadoManifestKey, WadoObjectReference>,
+  by_study: HashMap<(String, String), Vec<WadoInstanceKey>>,
+  by_series: HashMap<(String, String, String), Vec<WadoInstanceKey>>,
 }
 
 impl WadoManifestIndex {
@@ -242,20 +652,41 @@ impl WadoManifestIndex {
     storage_ids: &HashSet<String>,
     replace_all: bool,
   ) -> std::result::Result<(), String> {
+    self.ingest_for_project(entries, storage_ids, replace_all, None)
+  }
+
+  fn ingest_for_project(
+    &mut self,
+    entries: Vec<WadoManifestEntry>,
+    storage_ids: &HashSet<String>,
+    replace_all: bool,
+    replace_project_id: Option<&str>,
+  ) -> std::result::Result<(), String> {
     if replace_all {
-      self.instances.clear();
-      self.by_study.clear();
-      self.by_series.clear();
+      if let Some(project_id) = replace_project_id {
+        self.instances.retain(|(current_project, _), _| current_project != project_id);
+        self.by_study.retain(|(current_project, _), _| current_project != project_id);
+        self.by_series.retain(|(current_project, _, _), _| current_project != project_id);
+      } else {
+        self.instances.clear();
+        self.by_study.clear();
+        self.by_series.clear();
+      }
     }
     let mut batch_keys = HashSet::new();
     for entry in entries {
       validate_manifest_entry(&entry, storage_ids)?;
 
-      let key = (
+      let project_id = entry.project_id.unwrap_or_default();
+      if replace_project_id.is_some_and(|expected| expected != project_id) {
+        return Err("Manifest replacement entries must match projectId".to_string());
+      }
+      let instance_key = (
         entry.study_instance_uid.clone(),
         entry.series_instance_uid.clone(),
         entry.sop_instance_uid.clone(),
       );
+      let key = (project_id.clone(), instance_key.clone());
       if !batch_keys.insert(key.clone()) {
         return Err("Manifest contains duplicate DICOM UID tuples".to_string());
       }
@@ -263,14 +694,18 @@ impl WadoManifestIndex {
       if !self.instances.contains_key(&key) {
         self
           .by_study
-          .entry(entry.study_instance_uid.clone())
+          .entry((project_id.clone(), entry.study_instance_uid.clone()))
           .or_default()
-          .push(key.clone());
+          .push(instance_key.clone());
         self
           .by_series
-          .entry((entry.study_instance_uid, entry.series_instance_uid))
+          .entry((
+            project_id,
+            entry.study_instance_uid,
+            entry.series_instance_uid,
+          ))
           .or_default()
-          .push(key.clone());
+          .push(instance_key.clone());
       }
       self.instances.insert(key, entry.object);
     }
@@ -278,241 +713,80 @@ impl WadoManifestIndex {
   }
 
   fn study_instances(&self, study_uid: &str) -> Vec<WadoInstanceKey> {
-    self.by_study.get(study_uid).cloned().unwrap_or_default()
+    self.study_instances_for_project("", study_uid)
   }
 
   fn series_instances(&self, study_uid: &str, series_uid: &str) -> Vec<WadoInstanceKey> {
+    self.series_instances_for_project("", study_uid, series_uid)
+  }
+
+  fn get_for_project(&self, project_id: &str, key: &WadoInstanceKey) -> Option<WadoObjectReference> {
     self
-      .by_series
-      .get(&(study_uid.to_string(), series_uid.to_string()))
+      .instances
+      .get(&(project_id.to_string(), key.clone()))
+      .cloned()
+  }
+
+  fn study_instances_for_project(&self, project_id: &str, study_uid: &str) -> Vec<WadoInstanceKey> {
+    self
+      .by_study
+      .get(&(project_id.to_string(), study_uid.to_string()))
       .cloned()
       .unwrap_or_default()
   }
-}
 
-fn validate_manifest_entry(
-  entry: &WadoManifestEntry,
-  storage_ids: &HashSet<String>,
-) -> std::result::Result<(), String> {
-  if entry.study_instance_uid.is_empty()
-    || entry.series_instance_uid.is_empty()
-    || entry.sop_instance_uid.is_empty()
-    || entry.object.object_key.is_empty()
-  {
-    return Err("Manifest entries require DICOM UIDs and an object key".to_string());
-  }
-  if !storage_ids.contains(&entry.object.storage_id) {
-    return Err("Manifest entry references an unknown storageId".to_string());
-  }
-  if entry.object.version_id.as_deref() == Some("") {
-    return Err("versionId must be omitted or non-empty".to_string());
-  }
-  Ok(())
-}
-
-fn open_manifest_database(path: &str) -> std::result::Result<Connection, String> {
-  if path.trim().is_empty() {
-    return Err("manifest.sqlitePath must not be empty".to_string());
+  fn series_instances_for_project(
+    &self,
+    project_id: &str,
+    study_uid: &str,
+    series_uid: &str,
+  ) -> Vec<WadoInstanceKey> {
+    self
+      .by_series
+      .get(&(
+        project_id.to_string(),
+        study_uid.to_string(),
+        series_uid.to_string(),
+      ))
+      .cloned()
+      .unwrap_or_default()
   }
 
-  if path != ":memory:" {
-    if let Some(parent) = Path::new(path)
-      .parent()
-      .filter(|parent| !parent.as_os_str().is_empty())
-    {
-      std::fs::create_dir_all(parent)
-        .map_err(|_| "Could not create SQLite manifest directory".to_string())?;
-    }
-  }
-
-  let connection =
-    Connection::open(path).map_err(|_| "Could not open SQLite manifest database".to_string())?;
-  #[cfg(unix)]
-  if path != ":memory:" {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-      .map_err(|_| "Could not restrict SQLite manifest file permissions".to_string())?;
-  }
-  connection
-    .busy_timeout(std::time::Duration::from_secs(5))
-    .map_err(|_| "Could not configure SQLite manifest database".to_string())?;
-  connection
-    .execute_batch(
-      "PRAGMA journal_mode=WAL;
-       PRAGMA synchronous=NORMAL;
-       CREATE TABLE IF NOT EXISTS wado_manifest (
-         study_uid TEXT NOT NULL,
-         series_uid TEXT NOT NULL,
-         sop_uid TEXT NOT NULL,
-         storage_id TEXT NOT NULL,
-         object_key TEXT NOT NULL,
-         version_id TEXT,
-         PRIMARY KEY (study_uid, series_uid, sop_uid)
-       ) WITHOUT ROWID;",
+  fn metrics_for_project(&self, project_id: &str) -> (f64, f64, f64) {
+    (
+      self
+        .by_study
+        .keys()
+        .filter(|(current_project, _)| current_project == project_id)
+        .count() as f64,
+      self
+        .by_series
+        .keys()
+        .filter(|(current_project, _, _)| current_project == project_id)
+        .count() as f64,
+      self
+        .instances
+        .keys()
+        .filter(|(current_project, _)| current_project == project_id)
+        .count() as f64,
     )
-    .map_err(|_| "Could not initialize SQLite manifest database".to_string())?;
-  Ok(connection)
-}
-
-fn ingest_sqlite_manifest(
-  connection: &Arc<Mutex<Connection>>,
-  entries: Vec<WadoManifestEntry>,
-  storage_ids: &HashSet<String>,
-  replace_all: bool,
-) -> std::result::Result<(), String> {
-  let mut connection = connection
-    .lock()
-    .map_err(|_| "Manifest database lock is unavailable".to_string())?;
-  let transaction = connection
-    .transaction()
-    .map_err(|_| "Could not start SQLite manifest transaction".to_string())?;
-  if replace_all {
-    transaction
-      .execute("DELETE FROM wado_manifest", [])
-      .map_err(|_| "Could not clear previous SQLite manifest".to_string())?;
   }
-
-  {
-    let mut batch_keys = HashSet::new();
-    let mut insert = transaction
-      .prepare_cached(
-        "INSERT INTO wado_manifest \
-         (study_uid, series_uid, sop_uid, storage_id, object_key, version_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-         ON CONFLICT(study_uid, series_uid, sop_uid) DO UPDATE SET \
-           storage_id = excluded.storage_id, \
-           object_key = excluded.object_key, \
-           version_id = excluded.version_id",
-      )
-      .map_err(|_| "Could not prepare SQLite manifest import".to_string())?;
-
-    for entry in entries {
-      validate_manifest_entry(&entry, storage_ids)?;
-      let key = (
-        entry.study_instance_uid.clone(),
-        entry.series_instance_uid.clone(),
-        entry.sop_instance_uid.clone(),
-      );
-      if !batch_keys.insert(key) {
-        return Err("Manifest contains duplicate DICOM UID tuples".to_string());
-      }
-      insert
-        .execute(params![
-          entry.study_instance_uid,
-          entry.series_instance_uid,
-          entry.sop_instance_uid,
-          entry.object.storage_id,
-          entry.object.object_key,
-          entry.object.version_id,
-        ])
-        .map_err(|error| match error {
-          rusqlite::Error::SqliteFailure(code, _)
-            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
-          {
-            "Manifest contains duplicate DICOM UID tuples".to_string()
-          }
-          _ => "Could not import SQLite manifest entry".to_string(),
-        })?;
-    }
-  }
-
-  transaction
-    .commit()
-    .map_err(|_| "Could not commit SQLite manifest replacement".to_string())
-}
-
-async fn ingest_postgres_manifest(
-  pool: &PgPool,
-  entries: Vec<WadoManifestEntry>,
-  storage_ids: &HashSet<String>,
-  replace_all: bool,
-) -> std::result::Result<(), String> {
-  let mut transaction = pool
-    .begin()
-    .await
-    .map_err(|_| "Could not start PostgreSQL manifest transaction".to_string())?;
-  sqlx::query(
-    "CREATE TABLE IF NOT EXISTS wado_manifest (
-       study_uid TEXT NOT NULL,
-       series_uid TEXT NOT NULL,
-       sop_uid TEXT NOT NULL,
-       storage_id TEXT NOT NULL,
-       object_key TEXT NOT NULL,
-       version_id TEXT,
-       PRIMARY KEY (study_uid, series_uid, sop_uid)
-     )",
-  )
-  .execute(&mut *transaction)
-  .await
-  .map_err(|_| "Could not initialize PostgreSQL manifest database".to_string())?;
-
-  if replace_all {
-    sqlx::query("DELETE FROM wado_manifest")
-      .execute(&mut *transaction)
-      .await
-      .map_err(|_| "Could not clear previous PostgreSQL manifest".to_string())?;
-  }
-
-  let mut batch_keys = HashSet::new();
-  for entry in &entries {
-    validate_manifest_entry(entry, storage_ids)?;
-    let key = (
-      entry.study_instance_uid.clone(),
-      entry.series_instance_uid.clone(),
-      entry.sop_instance_uid.clone(),
-    );
-    if !batch_keys.insert(key) {
-      return Err("Manifest contains duplicate DICOM UID tuples".to_string());
-    }
-  }
-
-  for batch in entries.chunks(1000) {
-    let mut query = QueryBuilder::<Postgres>::new(
-      "INSERT INTO wado_manifest \
-       (study_uid, series_uid, sop_uid, storage_id, object_key, version_id) ",
-    );
-    query.push_values(batch, |mut row, entry| {
-      row
-        .push_bind(&entry.study_instance_uid)
-        .push_bind(&entry.series_instance_uid)
-        .push_bind(&entry.sop_instance_uid)
-        .push_bind(&entry.object.storage_id)
-        .push_bind(&entry.object.object_key)
-        .push_bind(&entry.object.version_id);
-    });
-    query.push(
-      " ON CONFLICT (study_uid, series_uid, sop_uid) DO UPDATE SET \
-       storage_id = EXCLUDED.storage_id, \
-       object_key = EXCLUDED.object_key, \
-       version_id = EXCLUDED.version_id",
-    );
-    query
-      .build()
-      .execute(&mut *transaction)
-      .await
-      .map_err(|_| "Could not import PostgreSQL manifest entries".to_string())?;
-  }
-
-  transaction
-    .commit()
-    .await
-    .map_err(|_| "Could not commit PostgreSQL manifest replacement".to_string())
 }
 
 #[derive(Clone)]
 enum WadoManifestStore {
   Disabled,
   Memory(Arc<RwLock<Arc<WadoManifestIndex>>>),
-  Sqlite(Arc<Mutex<Connection>>),
-  Postgres(PgPool),
+  Sqlite(Arc<SqliteManifestDb>),
+  Postgres(Arc<PostgresManifestDb>),
 }
 
 #[derive(Clone)]
 enum WadoManifestSnapshot {
   Disabled,
   Memory(Arc<WadoManifestIndex>),
-  Sqlite(Arc<Mutex<Connection>>),
-  Postgres(PgPool),
+  Sqlite(Arc<SqliteManifestDb>),
+  Postgres(Arc<PostgresManifestDb>),
 }
 
 impl WadoManifestStore {
@@ -526,7 +800,7 @@ impl WadoManifestStore {
           .clone(),
       ),
       Self::Sqlite(connection) => WadoManifestSnapshot::Sqlite(connection.clone()),
-      Self::Postgres(pool) => WadoManifestSnapshot::Postgres(pool.clone()),
+      Self::Postgres(database) => WadoManifestSnapshot::Postgres(database.clone()),
     }
   }
 }
@@ -540,183 +814,60 @@ impl WadoManifestSnapshot {
         index.by_series.len() as f64,
         index.instances.len() as f64,
       )),
-      Self::Sqlite(connection) => {
-        let connection = connection.clone();
-        tokio::task::spawn_blocking(move || {
-          let connection = connection
-            .lock()
-            .map_err(|_| "Manifest database lock is unavailable".to_string())?;
-          connection
-            .query_row(
-              "SELECT \
-                 (SELECT COUNT(DISTINCT study_uid) FROM wado_manifest), \
-                 (SELECT COUNT(*) FROM (SELECT study_uid, series_uid \
-                   FROM wado_manifest GROUP BY study_uid, series_uid)), \
-                 (SELECT COUNT(*) FROM wado_manifest)",
-              [],
-              |row| {
-                Ok((
-                  row.get::<_, i64>(0)?,
-                  row.get::<_, i64>(1)?,
-                  row.get::<_, i64>(2)?,
-                ))
-              },
-            )
-            .map(|(studies, series, instances)| (studies as f64, series as f64, instances as f64))
-            .map_err(|_| "Manifest database metrics query failed".to_string())
-        })
-        .await
-        .map_err(|_| "Manifest database task failed".to_string())?
-      }
-      Self::Postgres(pool) => sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT \
-           (SELECT COUNT(DISTINCT study_uid) FROM wado_manifest), \
-           (SELECT COUNT(*) FROM (SELECT study_uid, series_uid \
-             FROM wado_manifest GROUP BY study_uid, series_uid) AS manifest_series), \
-           (SELECT COUNT(*) FROM wado_manifest)",
-      )
-      .fetch_one(pool)
-      .await
-      .map(|(studies, series, instances)| (studies as f64, series as f64, instances as f64))
-      .map_err(|_| "Manifest database metrics query failed".to_string()),
+      Self::Sqlite(database) => database.metrics().await,
+      Self::Postgres(database) => database.metrics().await,
+    }
+  }
+
+  async fn metrics_for_project(
+    &self,
+    project_id: &str,
+  ) -> std::result::Result<(f64, f64, f64), String> {
+    match self {
+      Self::Disabled => Ok((0.0, 0.0, 0.0)),
+      Self::Memory(index) => Ok(index.metrics_for_project(project_id)),
+      Self::Sqlite(database) => database.metrics_for_project(project_id).await,
+      Self::Postgres(database) => database.metrics_for_project(project_id).await,
     }
   }
 
   async fn get(
     &self,
+    project_id: String,
     key: WadoInstanceKey,
   ) -> std::result::Result<Option<WadoObjectReference>, String> {
     match self {
       Self::Disabled => Err("Manifest resolver is disabled".to_string()),
-      Self::Memory(index) => Ok(index.instances.get(&key).cloned()),
-      Self::Sqlite(connection) => {
-        let connection = connection.clone();
-        tokio::task::spawn_blocking(move || {
-          let connection = connection
-            .lock()
-            .map_err(|_| "Manifest database lock is unavailable".to_string())?;
-          connection
-            .query_row(
-              "SELECT storage_id, object_key, version_id FROM wado_manifest \
-               WHERE study_uid = ?1 AND series_uid = ?2 AND sop_uid = ?3",
-              params![key.0, key.1, key.2],
-              |row| {
-                Ok(WadoObjectReference {
-                  storage_id: row.get(0)?,
-                  object_key: row.get(1)?,
-                  version_id: row.get(2)?,
-                })
-              },
-            )
-            .optional()
-            .map_err(|_| "Manifest database lookup failed".to_string())
-        })
-        .await
-        .map_err(|_| "Manifest database task failed".to_string())?
-      }
-      Self::Postgres(pool) => sqlx::query_as::<_, (String, String, Option<String>)>(
-        "SELECT storage_id, object_key, version_id FROM wado_manifest \
-           WHERE study_uid = $1 AND series_uid = $2 AND sop_uid = $3",
-      )
-      .bind(&key.0)
-      .bind(&key.1)
-      .bind(&key.2)
-      .fetch_optional(pool)
-      .await
-      .map(|reference| {
-        reference.map(|(storage_id, object_key, version_id)| WadoObjectReference {
-          storage_id,
-          object_key,
-          version_id,
-        })
-      })
-      .map_err(|_| "Manifest database lookup failed".to_string()),
+      Self::Memory(index) => Ok(index.get_for_project(&project_id, &key)),
+      Self::Sqlite(database) => database.get(project_id, key).await,
+      Self::Postgres(database) => database.get(project_id, key).await,
     }
   }
 
   async fn study_instances(
     &self,
+    project_id: String,
     study_uid: String,
   ) -> std::result::Result<Vec<WadoInstanceKey>, String> {
     match self {
       Self::Disabled => Err("Manifest resolver is disabled".to_string()),
-      Self::Memory(index) => Ok(index.study_instances(&study_uid)),
-      Self::Sqlite(connection) => {
-        let connection = connection.clone();
-        tokio::task::spawn_blocking(move || {
-          let connection = connection
-            .lock()
-            .map_err(|_| "Manifest database lock is unavailable".to_string())?;
-          let mut statement = connection
-            .prepare_cached(
-              "SELECT study_uid, series_uid, sop_uid FROM wado_manifest \
-               WHERE study_uid = ?1 ORDER BY series_uid, sop_uid",
-            )
-            .map_err(|_| "Manifest database query failed".to_string())?;
-          let rows = statement
-            .query_map(params![study_uid], |row| {
-              Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|_| "Manifest database query failed".to_string())?;
-          rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| "Manifest database query failed".to_string())
-        })
-        .await
-        .map_err(|_| "Manifest database task failed".to_string())?
-      }
-      Self::Postgres(pool) => sqlx::query_as::<_, WadoInstanceKey>(
-        "SELECT study_uid, series_uid, sop_uid FROM wado_manifest \
-         WHERE study_uid = $1 ORDER BY series_uid, sop_uid",
-      )
-      .bind(study_uid)
-      .fetch_all(pool)
-      .await
-      .map_err(|_| "Manifest database query failed".to_string()),
+      Self::Memory(index) => Ok(index.study_instances_for_project(&project_id, &study_uid)),
+      Self::Sqlite(database) => database.study_instances(project_id, study_uid).await,
+      Self::Postgres(database) => database.study_instances(project_id, study_uid).await,
     }
   }
 
   async fn series_instances(
     &self,
+    project_id: String,
     study_uid: String,
     series_uid: String,
   ) -> std::result::Result<Vec<WadoInstanceKey>, String> {
     match self {
       Self::Disabled => Err("Manifest resolver is disabled".to_string()),
-      Self::Memory(index) => Ok(index.series_instances(&study_uid, &series_uid)),
-      Self::Sqlite(connection) => {
-        let connection = connection.clone();
-        tokio::task::spawn_blocking(move || {
-          let connection = connection
-            .lock()
-            .map_err(|_| "Manifest database lock is unavailable".to_string())?;
-          let mut statement = connection
-            .prepare_cached(
-              "SELECT study_uid, series_uid, sop_uid FROM wado_manifest \
-               WHERE study_uid = ?1 AND series_uid = ?2 ORDER BY sop_uid",
-            )
-            .map_err(|_| "Manifest database query failed".to_string())?;
-          let rows = statement
-            .query_map(params![study_uid, series_uid], |row| {
-              Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|_| "Manifest database query failed".to_string())?;
-          rows
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|_| "Manifest database query failed".to_string())
-        })
-        .await
-        .map_err(|_| "Manifest database task failed".to_string())?
-      }
-      Self::Postgres(pool) => sqlx::query_as::<_, WadoInstanceKey>(
-        "SELECT study_uid, series_uid, sop_uid FROM wado_manifest \
-         WHERE study_uid = $1 AND series_uid = $2 ORDER BY sop_uid",
-      )
-      .bind(study_uid)
-      .bind(series_uid)
-      .fetch_all(pool)
-      .await
-      .map_err(|_| "Manifest database query failed".to_string()),
+      Self::Memory(index) => Ok(index.series_instances_for_project(&project_id, &study_uid, &series_uid)),
+      Self::Sqlite(database) => database.series_instances(project_id, study_uid, series_uid).await,
+      Self::Postgres(database) => database.series_instances(project_id, study_uid, series_uid).await,
     }
   }
 }
@@ -725,22 +876,98 @@ struct WadoRuntimeConfig {
   settings: Arc<WadoServerConfig>,
   storage_buckets: Arc<HashMap<String, s3::bucket::Bucket>>,
   manifest_store: WadoManifestStore,
+  auth_verifier: Option<Arc<WadoJwtVerifier>>,
+  disabled_projects: Arc<RwLock<HashSet<String>>>,
 }
 
 impl WadoRuntimeConfig {
   fn snapshot(&self) -> Arc<WadoRequestConfig> {
+    self.snapshot_for_project(String::new())
+  }
+
+  fn snapshot_for_project(&self, project_id: String) -> Arc<WadoRequestConfig> {
     Arc::new(WadoRequestConfig {
       settings: self.settings.clone(),
       storage_buckets: self.storage_buckets.clone(),
       manifest: self.manifest_store.snapshot(),
+      project_id,
     })
   }
+
+  async fn snapshot_for_request(
+    &self,
+    project_id: Option<String>,
+    authorization: Option<String>,
+  ) -> std::result::Result<Arc<WadoRequestConfig>, Rejection> {
+    match (&self.auth_verifier, project_id) {
+      (Some(verifier), Some(project_id)) => {
+        if !is_valid_project_id(&project_id) {
+          return Err(warp::reject::not_found());
+        }
+        verifier
+          .authorize(&project_id, authorization.as_deref())
+          .await
+          .map_err(warp::reject::custom)?;
+        if self
+          .disabled_projects
+          .read()
+          .map(|disabled| disabled.contains(&project_id))
+          .unwrap_or(true)
+        {
+          return Err(warp::reject::not_found());
+        }
+        Ok(self.snapshot_for_project(project_id))
+      }
+      (Some(_), None) => Err(warp::reject::custom(WadoAuthFailure::unauthorized())),
+      (None, Some(_)) => Err(warp::reject::not_found()),
+      (None, None) => Ok(self.snapshot()),
+    }
+  }
+}
+
+fn request_config_filter(
+  config: Arc<WadoRuntimeConfig>,
+) -> impl Filter<Extract = (Arc<WadoRequestConfig>,), Error = Rejection> + Clone {
+  warp::path("wado")
+    .and(warp::path::param::<String>())
+    .map(Some)
+    .or(warp::any().map(|| None))
+    .unify()
+    .and(warp::header::optional::<String>("authorization"))
+    .and_then(move |project_id, authorization| {
+      let config = config.clone();
+      async move {
+        config
+          .snapshot_for_request(project_id, authorization)
+          .await
+      }
+    })
+}
+
+fn retrieve_instance_metadata_route(
+  config: Arc<WadoRuntimeConfig>,
+) -> impl Filter<Extract = (Response,), Error = Rejection> + Clone {
+  request_config_filter(config)
+    .and(warp::path!("studies" / String / "series" / String / "instances" / String / "metadata"))
+    .and(warp::get())
+    .and_then(
+      |config: Arc<WadoRequestConfig>,
+       study_uid: String,
+       series_uid: String,
+       instance_uid: String| async move {
+        if !config.enable_metadata.unwrap_or(true) {
+          return Err(warp::reject::not_found());
+        }
+        retrieve_instance_metadata_handler(study_uid, series_uid, instance_uid, config).await
+      },
+    )
 }
 
 struct WadoRequestConfig {
   settings: Arc<WadoServerConfig>,
   storage_buckets: Arc<HashMap<String, s3::bucket::Bucket>>,
   manifest: WadoManifestSnapshot,
+  project_id: String,
 }
 
 impl Deref for WadoRequestConfig {
@@ -769,6 +996,7 @@ pub struct WadoServer {
   ingest_batch_count: AtomicU64,
   started: AtomicBool,
   manifest_ingest_lock: tokio::sync::Mutex<()>,
+  disabled_projects: Arc<RwLock<HashSet<String>>>,
   storage_ids: HashSet<String>,
   s3_buckets: Arc<HashMap<String, s3::bucket::Bucket>>,
   manifest_store: WadoManifestStore,
@@ -810,6 +1038,29 @@ impl WadoServer {
       .and_then(|manifest| manifest.postgres_url.as_deref())
       .filter(|url| !url.trim().is_empty());
     let resolver_enabled = manifest_adapter != WadoManifestAdapter::None;
+    if let Some(auth) = &config.auth {
+      auth.validate().map_err(Error::from_reason)?;
+      if config.storage_type != WadoStorageType::S3 || !resolver_enabled || !has_storages {
+        return Err(Error::from_reason(
+          "auth requires S3 storage with a manifest adapter and non-empty s3Storages",
+        ));
+      }
+      if config.enable_cors.unwrap_or(false) {
+        let origins = config
+          .cors_allowed_origins
+          .as_deref()
+          .unwrap_or_default()
+          .split(',')
+          .map(str::trim)
+          .filter(|origin| !origin.is_empty())
+          .collect::<Vec<_>>();
+        if origins.is_empty() || origins.iter().any(|origin| *origin == "*") {
+          return Err(Error::from_reason(
+            "authenticated WADO CORS requires explicit corsAllowedOrigins without wildcards",
+          ));
+        }
+      }
+    }
 
     match manifest_adapter {
       WadoManifestAdapter::None => {
@@ -913,15 +1164,13 @@ impl WadoServer {
       )))),
       WadoManifestAdapter::Sqlite => {
         let path = sqlite_path.unwrap();
-        let connection = open_manifest_database(path).map_err(Error::from_reason)?;
-        WadoManifestStore::Sqlite(Arc::new(Mutex::new(connection)))
+        let database = SqliteManifestDb::open(path).map_err(Error::from_reason)?;
+        WadoManifestStore::Sqlite(Arc::new(database))
       }
       WadoManifestAdapter::Postgres => {
-        let pool = PgPoolOptions::new()
-          .max_connections(16)
-          .connect_lazy(postgres_url.unwrap())
-          .map_err(|_| Error::from_reason("Could not configure PostgreSQL manifest database"))?;
-        WadoManifestStore::Postgres(pool)
+        let database = PostgresManifestDb::connect_lazy(postgres_url.unwrap())
+          .map_err(Error::from_reason)?;
+        WadoManifestStore::Postgres(Arc::new(database))
       }
     };
 
@@ -933,6 +1182,7 @@ impl WadoServer {
       ingest_batch_count: AtomicU64::new(0),
       started: AtomicBool::new(false),
       manifest_ingest_lock: tokio::sync::Mutex::new(()),
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
       storage_ids,
       s3_buckets: Arc::new(s3_buckets),
       manifest_store,
@@ -951,9 +1201,35 @@ impl WadoServer {
     if matches!(self.manifest_store, WadoManifestStore::Disabled) {
       return Err(Error::from_reason("Manifest mode is disabled"));
     }
-    let replace_all = options
-      .and_then(|options| options.replace_all)
-      .unwrap_or(false);
+    if self.config.auth.is_some() {
+      validate_tenant_manifest_entries(&entries).map_err(Error::from_reason)?;
+    }
+    let options = options.unwrap_or_default();
+    let replace_all = options.replace_all.unwrap_or(false);
+    let replace_project_id = options.project_id;
+    if replace_all && self.config.auth.is_some() && replace_project_id.is_none() {
+      return Err(Error::from_reason(
+        "options.projectId is required for replaceAll when auth is enabled",
+      ));
+    }
+    if replace_project_id
+      .as_deref()
+      .is_some_and(|project_id| project_id.is_empty())
+    {
+      return Err(Error::from_reason("options.projectId must not be empty"));
+    }
+    if !replace_all && replace_project_id.is_some() {
+      return Err(Error::from_reason("options.projectId requires replaceAll"));
+    }
+    if let Some(expected_project_id) = replace_project_id.as_deref() {
+      if entries.iter().any(|entry| {
+        entry.project_id.as_deref() != Some(expected_project_id)
+      }) {
+        return Err(Error::from_reason(
+          "Every replacement entry must match options.projectId",
+        ));
+      }
+    }
     if replace_all && self.started.load(Ordering::Acquire) {
       return Err(Error::from_reason(
         "Full manifest sync is only allowed before start; runtime ingestion is incremental",
@@ -971,7 +1247,12 @@ impl WadoServer {
           .clone();
         let mut replacement = (*current).clone();
         replacement
-          .ingest(entries, &self.storage_ids, replace_all)
+          .ingest_for_project(
+            entries,
+            &self.storage_ids,
+            replace_all,
+            replace_project_id.as_deref(),
+          )
           .map_err(Error::from_reason)?;
         let mut current = index
           .write()
@@ -981,15 +1262,27 @@ impl WadoServer {
       WadoManifestStore::Sqlite(connection) => {
         let connection = connection.clone();
         let storage_ids = self.storage_ids.clone();
+        let replace_project_id = replace_project_id.clone();
         tokio::task::spawn_blocking(move || {
-          ingest_sqlite_manifest(&connection, entries, &storage_ids, replace_all)
+          connection.ingest(
+            entries,
+            &storage_ids,
+            replace_all,
+            replace_project_id.as_deref(),
+          )
         })
         .await
         .map_err(|_| Error::from_reason("Manifest database task failed"))?
         .map_err(Error::from_reason)?;
       }
-      WadoManifestStore::Postgres(pool) => {
-        ingest_postgres_manifest(pool, entries, &self.storage_ids, replace_all)
+      WadoManifestStore::Postgres(database) => {
+        database
+          .ingest(
+          entries,
+          &self.storage_ids,
+          replace_all,
+          replace_project_id.as_deref(),
+          )
           .await
           .map_err(Error::from_reason)?;
       }
@@ -1025,6 +1318,77 @@ impl WadoServer {
     })
   }
 
+  /// Get current manifest counts for one project.
+  #[napi]
+  pub async fn get_project_manifest_metrics(
+    &self,
+    project_id: String,
+  ) -> Result<WadoProjectManifestMetrics> {
+    if !is_valid_project_id(&project_id) {
+      return Err(Error::from_reason("projectId must be a valid project identifier"));
+    }
+    let _ingest_guard = self.manifest_ingest_lock.lock().await;
+    let (study_count, series_count, instance_count) = if self.manifest_loaded.load(Ordering::Acquire) {
+      self
+        .manifest_store
+        .snapshot()
+        .metrics_for_project(&project_id)
+        .await
+        .map_err(Error::from_reason)?
+    } else {
+      (0.0, 0.0, 0.0)
+    };
+    let enabled = self
+      .disabled_projects
+      .read()
+      .map(|disabled| !disabled.contains(&project_id))
+      .unwrap_or(false);
+    let ready = enabled
+      && self.manifest_loaded.load(Ordering::Acquire)
+      && self.started.load(Ordering::Acquire)
+      && instance_count > 0.0;
+
+    Ok(WadoProjectManifestMetrics {
+      project_id,
+      study_count,
+      series_count,
+      instance_count,
+      enabled,
+      ready,
+    })
+  }
+
+  /// Enable or disable new WADO requests for one project.
+  #[napi]
+  pub fn set_project_enabled(&self, project_id: String, enabled: bool) -> Result<()> {
+    if !is_valid_project_id(&project_id) {
+      return Err(Error::from_reason("projectId must be a valid project identifier"));
+    }
+    let mut disabled = self
+      .disabled_projects
+      .write()
+      .map_err(|_| Error::from_reason("Project status is unavailable"))?;
+    if enabled {
+      disabled.remove(&project_id);
+    } else {
+      disabled.insert(project_id);
+    }
+    Ok(())
+  }
+
+  /// Get process liveness and WADO service readiness.
+  #[napi]
+  pub fn get_health_status(&self) -> WadoHealthStatus {
+    let manifest_loaded = self.manifest_loaded.load(Ordering::Acquire);
+    let started = self.started.load(Ordering::Acquire);
+    WadoHealthStatus {
+      live: true,
+      ready: manifest_loaded && started,
+      manifest_loaded,
+      started,
+    }
+  }
+
   /// Start the WADO-RS server
   #[napi]
   pub fn start(&mut self) -> Result<()> {
@@ -1033,17 +1397,32 @@ impl WadoServer {
         "ingestManifest() must succeed before start",
       ));
     }
-    self.started.store(true, Ordering::Release);
+    let auth_verifier = self
+      .config
+      .auth
+      .clone()
+      .map(WadoJwtVerifier::new)
+      .transpose()
+      .map_err(Error::from_reason)?
+      .map(Arc::new);
+    if let Some(verifier) = &auth_verifier {
+      WADO_RUNTIME
+        .block_on(verifier.refresh())
+        .map_err(|_| Error::from_reason("Could not load WADO authorization keys"))?;
+    }
 
     let settings = Arc::new(self.config.clone());
     let config = Arc::new(WadoRuntimeConfig {
       settings,
       storage_buckets: self.s3_buckets.clone(),
       manifest_store: self.manifest_store.clone(),
+      auth_verifier,
+      disabled_projects: self.disabled_projects.clone(),
     });
     let port = self.port;
     let bind_address = self.bind_address;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
     let handle = WADO_RUNTIME.spawn(async move {
       // CORS handling
@@ -1074,125 +1453,104 @@ impl WadoServer {
         if config.verbose.unwrap_or(false) {
           println!("CORS disabled");
         }
-        warp::cors().allow_any_origin()
+        warp::cors()
       };
 
       // ================================================================
       // Route 1: Retrieve Study - GET /studies/{studyUID}
       // ================================================================
-      let config_retrieve_study = config.clone();
-      let retrieve_study = warp::path!("studies" / String)
+      let retrieve_study = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String))
         .and(warp::get())
         .and(warp::header::optional::<String>("accept"))
-        .and_then(move |study_uid: String, accept: Option<String>| {
-          let config = config_retrieve_study.snapshot();
-          async move { retrieve_study_handler(study_uid, accept, config).await }
-        });
+        .and_then(
+          move |config: Arc<WadoRequestConfig>, study_uid: String, accept: Option<String>| async move {
+            retrieve_study_handler(study_uid, accept, config).await
+          },
+        );
 
       // ================================================================
       // Route 2: Retrieve Series - GET /studies/{studyUID}/series/{seriesUID}
       // ================================================================
-      let config_retrieve_series = config.clone();
-      let retrieve_series = warp::path!("studies" / String / "series" / String)
+      let retrieve_series = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "series" / String))
         .and(warp::get())
         .and(warp::header::optional::<String>("accept"))
         .and_then(
-          move |study_uid: String, series_uid: String, accept: Option<String>| {
-            let config = config_retrieve_series.snapshot();
-            async move { retrieve_series_handler(study_uid, series_uid, accept, config).await }
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                accept: Option<String>| async move {
+            retrieve_series_handler(study_uid, series_uid, accept, config).await
           },
         );
 
       // ================================================================
       // Route 3: Retrieve Instance - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}
       // ================================================================
-      let config_retrieve_instance = config.clone();
-      let retrieve_instance =
-        warp::path!("studies" / String / "series" / String / "instances" / String)
-          .and(warp::get())
-          .and(warp::header::optional::<String>("accept"))
-          .and_then(
-            move |study_uid: String,
-                  series_uid: String,
-                  instance_uid: String,
-                  accept: Option<String>| {
-              let config = config_retrieve_instance.snapshot();
-              async move {
-                retrieve_instance_handler(study_uid, series_uid, instance_uid, accept, config).await
-              }
-            },
-          );
+      let retrieve_instance = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "series" / String / "instances" / String))
+        .and(warp::get())
+        .and(warp::header::optional::<String>("accept"))
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                accept: Option<String>| async move {
+            retrieve_instance_handler(study_uid, series_uid, instance_uid, accept, config).await
+          },
+        );
 
       // ================================================================
       // Route 4: Retrieve Metadata (Study) - GET /studies/{studyUID}/metadata
       // ================================================================
-      let config_study_metadata = config.clone();
-      let retrieve_study_metadata = warp::path!("studies" / String / "metadata")
+      let retrieve_study_metadata = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "metadata"))
         .and(warp::get())
-        .and_then(move |study_uid: String| {
-          let config = config_study_metadata.snapshot();
-          async move {
-            if !config.enable_metadata.unwrap_or(true) {
-              return Err(warp::reject::not_found());
-            }
-            retrieve_study_metadata_handler(study_uid, config).await
+        .and_then(move |config: Arc<WadoRequestConfig>, study_uid: String| async move {
+          if !config.enable_metadata.unwrap_or(true) {
+            return Err(warp::reject::not_found());
           }
+          retrieve_study_metadata_handler(study_uid, config).await
         });
 
       // ================================================================
       // Route 5: Retrieve Metadata (Series) - GET /studies/{studyUID}/series/{seriesUID}/metadata
       // ================================================================
-      let config_series_metadata = config.clone();
-      let retrieve_series_metadata =
-        warp::path!("studies" / String / "series" / String / "metadata")
-          .and(warp::get())
-          .and_then(move |study_uid: String, series_uid: String| {
-            let config = config_series_metadata.snapshot();
-            async move {
-              if !config.enable_metadata.unwrap_or(true) {
-                return Err(warp::reject::not_found());
-              }
-              retrieve_series_metadata_handler(study_uid, series_uid, config).await
+      let retrieve_series_metadata = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "series" / String / "metadata"))
+        .and(warp::get())
+        .and_then(
+          move |config: Arc<WadoRequestConfig>, study_uid: String, series_uid: String| async move {
+            if !config.enable_metadata.unwrap_or(true) {
+              return Err(warp::reject::not_found());
             }
-          });
+            retrieve_series_metadata_handler(study_uid, series_uid, config).await
+          },
+        );
 
       // ================================================================
       // Route 6: Retrieve Instance Metadata - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/metadata
       // ================================================================
-      let config_instance_metadata = config.clone();
-      let retrieve_instance_metadata =
-        warp::path!("studies" / String / "series" / String / "instances" / String / "metadata")
-          .and(warp::get())
-          .and_then(
-            move |study_uid: String, series_uid: String, instance_uid: String| {
-              let config = config_instance_metadata.snapshot();
-              async move {
-                if !config.enable_metadata.unwrap_or(true) {
-                  return Err(warp::reject::not_found());
-                }
-                retrieve_instance_metadata_handler(study_uid, series_uid, instance_uid, config)
-                  .await
-              }
-            },
-          );
+      let retrieve_instance_metadata = retrieve_instance_metadata_route(config.clone());
 
       // ================================================================
       // Route 7: Retrieve Frames - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/frames/{frameList}
       // ================================================================
-      let config_frames = config.clone();
-      let retrieve_frames = warp::path!(
-        "studies" / String / "series" / String / "instances" / String / "frames" / String
-      )
-      .and(warp::get())
-      .and(warp::header::optional::<String>("accept"))
-      .and_then(
-        move |study_uid: String,
-              series_uid: String,
-              instance_uid: String,
-              frame_list: String,
-              accept: Option<String>| {
-          let config = config_frames.snapshot();
-          async move {
+      let retrieve_frames = request_config_filter(config.clone())
+        .and(warp::path!(
+          "studies" / String / "series" / String / "instances" / String / "frames" / String
+        ))
+        .and(warp::get())
+        .and(warp::header::optional::<String>("accept"))
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                frame_list: String,
+                accept: Option<String>| async move {
             if !config.enable_frames.unwrap_or(true) {
               return Err(warp::reject::not_found());
             }
@@ -1205,84 +1563,77 @@ impl WadoServer {
               config,
             )
             .await
-          }
-        },
-      );
+          },
+        );
 
       // ================================================================
       // Route 8: Retrieve Bulkdata - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/bulkdata/{attributePath}
       // ================================================================
-      let config_bulkdata = config.clone();
-      let retrieve_bulkdata = warp::path!(
-        "studies" / String / "series" / String / "instances" / String / "bulkdata" / String
-      )
-      .and(warp::get())
-      .and_then(
-        move |study_uid: String,
-              series_uid: String,
-              instance_uid: String,
-              attribute_path: String| {
-          let config = config_bulkdata.snapshot();
-          async move {
+      let retrieve_bulkdata = request_config_filter(config.clone())
+        .and(warp::path!(
+          "studies" / String / "series" / String / "instances" / String / "bulkdata" / String
+        ))
+        .and(warp::get())
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                attribute_path: String| async move {
             if !config.enable_bulkdata.unwrap_or(false) {
               return Err(warp::reject::not_found());
             }
             retrieve_bulkdata_handler(study_uid, series_uid, instance_uid, attribute_path, config)
               .await
-          }
-        },
-      );
+          },
+        );
 
       // ================================================================
       // Route 9: Retrieve Rendered - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/rendered
       // ================================================================
-      let config_rendered = config.clone();
-      let retrieve_rendered =
-        warp::path!("studies" / String / "series" / String / "instances" / String / "rendered")
-          .and(warp::get())
-          .and(warp::query::<std::collections::HashMap<String, String>>())
-          .and(warp::header::optional::<String>("accept"))
-          .and_then(
-            move |study_uid: String,
-                  series_uid: String,
-                  instance_uid: String,
-                  params: std::collections::HashMap<String, String>,
-                  accept: Option<String>| {
-              let config = config_rendered.snapshot();
-              async move {
-                if !config.enable_rendered.unwrap_or(false) {
-                  return Err(warp::reject::not_found());
-                }
-                retrieve_rendered_handler(
-                  study_uid,
-                  series_uid,
-                  instance_uid,
-                  None,
-                  params,
-                  accept,
-                  config,
-                )
-                .await
-              }
-            },
-          );
+      let retrieve_rendered = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "series" / String / "instances" / String / "rendered"))
+        .and(warp::get())
+        .and(warp::query::<std::collections::HashMap<String, String>>())
+        .and(warp::header::optional::<String>("accept"))
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                params: std::collections::HashMap<String, String>,
+                accept: Option<String>| async move {
+            if !config.enable_rendered.unwrap_or(false) {
+              return Err(warp::reject::not_found());
+            }
+            retrieve_rendered_handler(
+              study_uid,
+              series_uid,
+              instance_uid,
+              None,
+              params,
+              accept,
+              config,
+            )
+            .await
+          },
+        );
 
-      let config_frame_rendered = config.clone();
-      let retrieve_frame_rendered = warp::path!(
-        "studies" / String / "series" / String / "instances" / String / "frames" / String / "rendered"
-      )
-      .and(warp::get())
-      .and(warp::query::<std::collections::HashMap<String, String>>())
-      .and(warp::header::optional::<String>("accept"))
-      .and_then(
-        move |study_uid: String,
-              series_uid: String,
-              instance_uid: String,
-              frame: String,
-              params: std::collections::HashMap<String, String>,
-              accept: Option<String>| {
-          let config = config_frame_rendered.snapshot();
-          async move {
+      let retrieve_frame_rendered = request_config_filter(config.clone())
+        .and(warp::path!(
+          "studies" / String / "series" / String / "instances" / String / "frames" / String / "rendered"
+        ))
+        .and(warp::get())
+        .and(warp::query::<std::collections::HashMap<String, String>>())
+        .and(warp::header::optional::<String>("accept"))
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                frame: String,
+                params: std::collections::HashMap<String, String>,
+                accept: Option<String>| async move {
             if !config.enable_rendered.unwrap_or(false) {
               return Err(warp::reject::not_found());
             }
@@ -1296,42 +1647,31 @@ impl WadoServer {
               config,
             )
             .await
-          }
-        },
-      );
+          },
+        );
 
       // ================================================================
       // Route 10: Retrieve Thumbnail - GET /studies/{studyUID}/series/{seriesUID}/instances/{instanceUID}/thumbnail
       // ================================================================
-      let config_thumbnail = config.clone();
-      let retrieve_thumbnail =
-        warp::path!("studies" / String / "series" / String / "instances" / String / "thumbnail")
-          .and(warp::get())
-          .and(warp::query::<std::collections::HashMap<String, String>>())
-          .and(warp::header::optional::<String>("accept"))
-          .and_then(
-            move |study_uid: String,
-                  series_uid: String,
-                  instance_uid: String,
-                  params: std::collections::HashMap<String, String>,
-                  accept: Option<String>| {
-              let config = config_thumbnail.snapshot();
-              async move {
-                if !config.enable_thumbnail.unwrap_or(false) {
-                  return Err(warp::reject::not_found());
-                }
-                retrieve_thumbnail_handler(
-                  study_uid,
-                  series_uid,
-                  instance_uid,
-                  params,
-                  accept,
-                  config,
-                )
-                .await
-              }
-            },
-          );
+      let retrieve_thumbnail = request_config_filter(config.clone())
+        .and(warp::path!("studies" / String / "series" / String / "instances" / String / "thumbnail"))
+        .and(warp::get())
+        .and(warp::query::<std::collections::HashMap<String, String>>())
+        .and(warp::header::optional::<String>("accept"))
+        .and_then(
+          move |config: Arc<WadoRequestConfig>,
+                study_uid: String,
+                series_uid: String,
+                instance_uid: String,
+                params: std::collections::HashMap<String, String>,
+                accept: Option<String>| async move {
+            if !config.enable_thumbnail.unwrap_or(false) {
+              return Err(warp::reject::not_found());
+            }
+            retrieve_thumbnail_handler(study_uid, series_uid, instance_uid, params, accept, config)
+              .await
+          },
+        );
 
       // Combine all routes
       let routes = retrieve_study
@@ -1349,6 +1689,7 @@ impl WadoServer {
         .recover(handle_rejection);
 
       let bound = warp::serve(routes).bind((bind_address, port)).await;
+      let _ = ready_tx.send(());
 
       if config.verbose.unwrap_or(false) {
         println!("WADO-RS server started on port {}", port);
@@ -1362,6 +1703,13 @@ impl WadoServer {
         .await;
     });
 
+      if ready_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+        handle.abort();
+        return Err(Error::from_reason("WADO server failed to bind"));
+      }
+
+    self.started.store(true, Ordering::Release);
+
     self.shutdown_tx = Some(shutdown_tx);
 
     Ok(())
@@ -1373,6 +1721,7 @@ impl WadoServer {
     if let Some(tx) = self.shutdown_tx.take() {
       let _ = tx.send(());
     }
+    self.started.store(false, Ordering::Release);
     if self.config.verbose.unwrap_or(false) {
       println!("WADO-RS server stopped");
     }
@@ -1399,7 +1748,7 @@ async fn load_dicom_file(
     );
     let object = config
       .manifest
-      .get(key)
+      .get(config.project_id.clone(), key)
       .await?
       .ok_or_else(|| "DICOM instance not found".to_string())?;
     let bucket = config
@@ -1528,7 +1877,7 @@ async fn list_study_instances(
     let started = Instant::now();
     let instances = config
       .manifest
-      .study_instances(study_uid.to_string())
+      .study_instances(config.project_id.clone(), study_uid.to_string())
       .await?;
     if config.verbose.unwrap_or(false) {
       println!(
@@ -1575,7 +1924,11 @@ async fn list_series_instances(
     let started = Instant::now();
     let instances = config
       .manifest
-      .series_instances(study_uid.to_string(), series_uid.to_string())
+      .series_instances(
+        config.project_id.clone(),
+        study_uid.to_string(),
+        series_uid.to_string(),
+      )
       .await?;
     if config.verbose.unwrap_or(false) {
       println!(
@@ -2792,7 +3145,20 @@ fn parse_accept_header(accept: Option<&str>) -> WadoMediaType {
 }
 
 async fn handle_rejection(err: warp::Rejection) -> std::result::Result<Response, warp::Rejection> {
-  if err.is_not_found() {
+  if let Some(auth_failure) = err.find::<WadoAuthFailure>() {
+    let mut response = warp::reply::json(&serde_json::json!({
+      "error": auth_failure.message,
+    }))
+    .into_response();
+    *response.status_mut() = auth_failure.status;
+    if auth_failure.status == StatusCode::UNAUTHORIZED {
+      response.headers_mut().insert(
+        warp::http::header::WWW_AUTHENTICATE,
+        warp::http::HeaderValue::from_static("Bearer"),
+      );
+    }
+    Ok(response)
+  } else if err.is_not_found() {
     Ok(
       warp::reply::with_status(
         warp::reply::json(&serde_json::json!({
@@ -3357,6 +3723,7 @@ mod tests {
 
   fn manifest_entry(object_key: &str) -> WadoManifestEntry {
     WadoManifestEntry {
+      project_id: None,
       study_instance_uid: "1.2.3".to_string(),
       series_instance_uid: "1.2.3.4".to_string(),
       sop_instance_uid: "1.2.3.4.5".to_string(),
@@ -3379,6 +3746,7 @@ mod tests {
         sqlite_path: None,
         postgres_url: None,
       }),
+      auth: None,
       bind_address: Some("127.0.0.1".to_string()),
       enable_metadata: None,
       enable_frames: None,
@@ -3407,13 +3775,14 @@ mod tests {
       "1.2.3.4".to_string(),
       "1.2.3.4.5".to_string(),
     );
+    let legacy_key = (String::new(), uid.clone());
 
     assert_eq!(
-      older_revision.instances[&uid].object_key,
+      older_revision.instances[&legacy_key].object_key,
       "opaque/revision-a"
     );
     assert_eq!(
-      newer_revision.instances[&uid].object_key,
+      newer_revision.instances[&legacy_key].object_key,
       "opaque/revision-b"
     );
     assert_eq!(older_revision.study_instances("1.2.3"), vec![uid.clone()]);
@@ -3421,6 +3790,381 @@ mod tests {
       newer_revision.series_instances("1.2.3", "1.2.3.4"),
       vec![uid]
     );
+  }
+
+  #[test]
+  fn manifest_scopes_identical_uids_to_different_projects() {
+    let storage_ids = HashSet::from(["project-store".to_string()]);
+    let mut project_a = manifest_entry("opaque/project-a-instance");
+    project_a.project_id = Some("project-a".to_string());
+    let mut project_b = manifest_entry("opaque/project-b-instance");
+    project_b.project_id = Some("project-b".to_string());
+    let index = WadoManifestIndex::build(vec![project_a, project_b], &storage_ids).unwrap();
+    let uid = (
+      "1.2.3".to_string(),
+      "1.2.3.4".to_string(),
+      "1.2.3.4.5".to_string(),
+    );
+
+    assert_eq!(
+      index
+        .get_for_project("project-a", &uid)
+        .unwrap()
+        .object_key,
+      "opaque/project-a-instance"
+    );
+    assert_eq!(
+      index
+        .get_for_project("project-b", &uid)
+        .unwrap()
+        .object_key,
+      "opaque/project-b-instance"
+    );
+    assert!(index.get_for_project("project-c", &uid).is_none());
+  }
+
+  #[test]
+  fn manifest_replace_all_only_replaces_the_selected_project() {
+    let storage_ids = HashSet::from(["project-store".to_string()]);
+    let mut project_a = manifest_entry("opaque/project-a-old");
+    project_a.project_id = Some("project-a".to_string());
+    let mut project_b = manifest_entry("opaque/project-b-old");
+    project_b.project_id = Some("project-b".to_string());
+    let mut index = WadoManifestIndex::build(vec![project_a], &storage_ids).unwrap();
+    index
+      .ingest(vec![project_b], &storage_ids, false)
+      .unwrap();
+
+    let mut project_a_replacement = manifest_entry("opaque/project-a-new");
+    project_a_replacement.project_id = Some("project-a".to_string());
+    index
+      .ingest_for_project(
+        vec![project_a_replacement],
+        &storage_ids,
+        true,
+        Some("project-a"),
+      )
+      .unwrap();
+    let uid = (
+      "1.2.3".to_string(),
+      "1.2.3.4".to_string(),
+      "1.2.3.4.5".to_string(),
+    );
+
+    assert_eq!(index.get_for_project("project-a", &uid).unwrap().object_key, "opaque/project-a-new");
+    assert_eq!(index.get_for_project("project-b", &uid).unwrap().object_key, "opaque/project-b-old");
+  }
+
+  #[test]
+  fn auth_claim_policy_binds_token_type_project_and_optional_scope() {
+    let verifier = WadoJwtVerifier::new(WadoAuthConfig {
+      jwks_url: "https://identity.example.test/keys".to_string(),
+      issuer: "https://identity.example.test".to_string(),
+      audience: "wado-api".to_string(),
+      project_claim: Some("projects".to_string()),
+      token_type_claim: "token_use".to_string(),
+      token_type_value: "access".to_string(),
+      scope_claim: Some("scope".to_string()),
+      required_scope: Some("dicom.read".to_string()),
+      allowed_algorithms: None,
+      jwks_cache_seconds: None,
+      jwks_timeout_seconds: None,
+      clock_skew_seconds: None,
+    })
+    .unwrap();
+    let claims = serde_json::json!({
+      "token_use": "access",
+      "projects": ["project-a", "project-b"],
+      "scope": "openid dicom.read"
+    });
+
+    assert!(verifier.authorize_claims(&claims, "project-a").is_ok());
+    assert_eq!(
+      verifier.authorize_claims(&claims, "project-c").unwrap_err().status,
+      StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+      verifier
+        .authorize_claims(&serde_json::json!({
+          "token_use": "id",
+          "projects": ["project-a"],
+          "scope": "dicom.read"
+        }), "project-a")
+        .unwrap_err()
+        .status,
+      StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+      verifier
+        .authorize_claims(&serde_json::json!({
+          "token_use": "access",
+          "projects": ["project-a"],
+          "scope": "openid"
+        }), "project-a")
+        .unwrap_err()
+        .status,
+      StatusCode::FORBIDDEN
+    );
+  }
+
+  #[test]
+  fn tenant_manifest_requires_project_and_pinned_version() {
+    let mut entry = manifest_entry("opaque/key");
+    entry.project_id = Some("project-a".to_string());
+    assert!(validate_tenant_manifest_entries(std::slice::from_ref(&entry)).is_ok());
+
+    entry.object.version_id = None;
+    assert!(validate_tenant_manifest_entries(std::slice::from_ref(&entry)).is_err());
+    entry.object.version_id = Some("version-1".to_string());
+    entry.project_id = None;
+    assert!(validate_tenant_manifest_entries(std::slice::from_ref(&entry)).is_err());
+  }
+
+  #[test]
+  fn unknown_jwks_kids_do_not_trigger_a_fetch_per_request() {
+    let fresh_cache = WadoJwksCache {
+      keys_by_id: HashMap::from([("known".to_string(), None)]),
+      refreshed_at: Instant::now(),
+    };
+    assert!(!should_refresh_jwks(Some(&fresh_cache), "unknown", 300));
+    assert!(!should_refresh_jwks(Some(&fresh_cache), "known", 300));
+    assert!(should_refresh_jwks(Some(&fresh_cache), "unknown", 0));
+    assert!(should_refresh_jwks(None, "unknown", 300));
+
+    let stale_unknown_cache = WadoJwksCache {
+      keys_by_id: HashMap::new(),
+      refreshed_at: Instant::now() - JWKS_UNKNOWN_KID_REFRESH_INTERVAL,
+    };
+    assert!(should_refresh_jwks(Some(&stale_unknown_cache), "unknown", 300));
+  }
+
+  #[test]
+  fn authenticated_runtime_never_falls_back_to_legacy_scope() {
+    let runtime = WadoRuntimeConfig {
+      settings: Arc::new(test_server_config()),
+      storage_buckets: Arc::new(HashMap::new()),
+      manifest_store: WadoManifestStore::Disabled,
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
+      auth_verifier: Some(Arc::new(
+        WadoJwtVerifier::new(WadoAuthConfig {
+          jwks_url: "https://identity.example.test/keys".to_string(),
+          issuer: "https://identity.example.test".to_string(),
+          audience: "wado-api".to_string(),
+          project_claim: None,
+          token_type_claim: "token_use".to_string(),
+          token_type_value: "access".to_string(),
+          scope_claim: None,
+          required_scope: None,
+          allowed_algorithms: None,
+          jwks_cache_seconds: None,
+          jwks_timeout_seconds: None,
+          clock_skew_seconds: None,
+        })
+        .unwrap(),
+      )),
+    };
+
+    let missing_token = WADO_RUNTIME.block_on(runtime.snapshot_for_request(None, None));
+    let missing_token_error = match missing_token {
+      Err(error) => error,
+      Ok(_) => panic!("expected tokenless request to be rejected"),
+    };
+    assert_eq!(
+      missing_token_error.find::<WadoAuthFailure>().unwrap().status,
+      StatusCode::UNAUTHORIZED
+    );
+    let unscoped_request =
+      WADO_RUNTIME.block_on(runtime.snapshot_for_request(Some("project-a".to_string()), None));
+    let unscoped_error = match unscoped_request {
+      Err(error) => error,
+      Ok(_) => panic!("expected request without a token to be rejected"),
+    };
+    assert_eq!(
+      unscoped_error.find::<WadoAuthFailure>().unwrap().status,
+      StatusCode::UNAUTHORIZED
+    );
+  }
+
+  #[tokio::test]
+  async fn signed_jwt_retrieves_metadata_through_project_route() {
+    use tokio::io::AsyncWriteExt;
+
+    let verifier = Arc::new(WadoJwtVerifier::new(WadoAuthConfig {
+      jwks_url: "https://identity.example.test/keys".to_string(),
+      issuer: "https://identity.example.test".to_string(),
+      audience: "wado-api".to_string(),
+      project_claim: Some("projects".to_string()),
+      token_type_claim: "token_use".to_string(),
+      token_type_value: "access".to_string(),
+      scope_claim: Some("scope".to_string()),
+      required_scope: Some("dicom.read".to_string()),
+      allowed_algorithms: None,
+      jwks_cache_seconds: None,
+      jwks_timeout_seconds: None,
+      clock_skew_seconds: None,
+    }).unwrap());
+    let jwk: Jwk = serde_json::from_value(serde_json::json!({
+      "kty": "RSA",
+      "kid": "wado-test-key",
+      "alg": "RS256",
+      "use": "sig",
+      "n": "yRE6rHuNR0QbHO3H3Kt2pOKGVhQqGZXInOduQNxXzuKlvQTLUTv4l4sggh5_CYYi_cvI-SXVT9kPWSKXxJXBXd_4LkvcPuUakBoAkfh-eiFVMh2VrUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHRyIxuy0ZMeZfxVL5arMhw1SRELB8HoGfG_AtH89BIE9jDBHZ9dLelK9a184zAf8LwoPLxvJb3Il5nncqPcSfKDDodMFBIMc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xqi-yUod-j8MtvIj812dkS4QMiRVN_by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5TdQ",
+      "e": "AQAB"
+    })).unwrap();
+    *verifier.cache.write().await = Some(WadoJwksCache {
+      keys_by_id: HashMap::from([("wado-test-key".to_string(), Some(jwk))]),
+      refreshed_at: Instant::now(),
+    });
+    let study_uid = "1.2.3";
+    let series_uid = "1.2.3.4";
+    let instance_uid = "1.2.3.4.5";
+    let mut entry = manifest_entry("opaque/project-a-instance");
+    entry.project_id = Some("project-a".to_string());
+    let manifest = WadoManifestIndex::build(
+      vec![entry],
+      &HashSet::from(["project-store".to_string()]),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s3_address = listener.local_addr().unwrap();
+    let s3_response = include_bytes!("../../__test__/fixtures/test.dcm").to_vec();
+    let s3_stub = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let mut request = Vec::new();
+      let mut chunk = [0; 1024];
+      loop {
+        let bytes_read = tokio::io::AsyncReadExt::read(&mut stream, &mut chunk)
+          .await
+          .unwrap();
+        if bytes_read == 0 {
+          break;
+        }
+        request.extend_from_slice(&chunk[..bytes_read]);
+        if request.windows(4).any(|window| window == b"\r\n\r\n") {
+          break;
+        }
+      }
+      assert!(String::from_utf8_lossy(&request).contains("versionId=revision-version"));
+      let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        s3_response.len()
+      );
+      stream.write_all(headers.as_bytes()).await.unwrap();
+      stream.write_all(&s3_response).await.unwrap();
+    });
+    let bucket = crate::utils::s3::build_s3_bucket(&crate::utils::S3Config {
+      bucket: "test-bucket".to_string(),
+      access_key: "test-access-key".to_string(),
+      secret_key: "test-secret-key".to_string(),
+      endpoint: Some(format!("http://{s3_address}")),
+    });
+    let storage_buckets = Arc::new(HashMap::from([("project-store".to_string(), bucket)]));
+    let manifest_store =
+      WadoManifestStore::Memory(Arc::new(RwLock::new(Arc::new(manifest))));
+    let disabled_projects = Arc::new(RwLock::new(HashSet::new()));
+    let server = WadoServer {
+      port: 0,
+      bind_address: "127.0.0.1".parse().unwrap(),
+      config: test_server_config(),
+      manifest_loaded: AtomicBool::new(true),
+      ingest_batch_count: AtomicU64::new(0),
+      started: AtomicBool::new(true),
+      manifest_ingest_lock: tokio::sync::Mutex::new(()),
+      disabled_projects: disabled_projects.clone(),
+      storage_ids: HashSet::from(["project-store".to_string()]),
+      s3_buckets: storage_buckets.clone(),
+      manifest_store: manifest_store.clone(),
+      shutdown_tx: None,
+    };
+    let runtime = Arc::new(WadoRuntimeConfig {
+      settings: Arc::new(test_server_config()),
+      storage_buckets,
+      manifest_store,
+      auth_verifier: Some(verifier),
+      disabled_projects,
+    });
+    let route = retrieve_instance_metadata_route(runtime).recover(handle_rejection);
+    let route_path = format!(
+      "/wado/project-a/studies/{study_uid}/series/{series_uid}/instances/{instance_uid}/metadata"
+    );
+
+    let missing_token = warp::test::request()
+      .path(&route_path)
+      .reply(&route)
+      .await;
+    assert_eq!(missing_token.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(missing_token.headers().get("www-authenticate").unwrap(), "Bearer");
+
+    let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap()
+      .as_secs();
+    let token_for = |projects: Vec<&str>| {
+      let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
+      header.kid = Some("wado-test-key".to_string());
+      jsonwebtoken::encode(
+        &header,
+        &serde_json::json!({
+          "iss": "https://identity.example.test",
+          "aud": "wado-api",
+          "exp": now + 60,
+          "token_use": "access",
+          "projects": projects,
+          "scope": "openid dicom.read"
+        }),
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("test-fixtures/wado-test-private.pem"))
+          .unwrap(),
+      )
+      .unwrap()
+    };
+    let valid_token = token_for(vec!["project-a"]);
+    let authorized = warp::test::request()
+      .path(&route_path)
+      .header("authorization", format!("Bearer {valid_token}"))
+      .reply(&route)
+      .await;
+    assert_eq!(authorized.status(), StatusCode::OK);
+    assert_eq!(authorized.headers().get("content-type").unwrap(), "application/dicom+json");
+    let metadata: serde_json::Value = serde_json::from_slice(authorized.body()).unwrap();
+    assert_eq!(metadata.as_array().unwrap().len(), 1);
+    s3_stub.await.unwrap();
+    let health = server.get_health_status();
+    assert!(health.live);
+    assert!(health.ready);
+
+    server
+      .set_project_enabled("project-a".to_string(), false)
+      .unwrap();
+    let disabled_metrics = server
+      .get_project_manifest_metrics("project-a".to_string())
+      .await
+      .unwrap();
+    assert!(!disabled_metrics.enabled);
+    assert!(!disabled_metrics.ready);
+    let disabled_request = warp::test::request()
+      .path(&route_path)
+      .header("authorization", format!("Bearer {valid_token}"))
+      .reply(&route)
+      .await;
+    assert_eq!(disabled_request.status(), StatusCode::NOT_FOUND);
+
+    server
+      .set_project_enabled("project-a".to_string(), true)
+      .unwrap();
+    let reenabled_metrics = server
+      .get_project_manifest_metrics("project-a".to_string())
+      .await
+      .unwrap();
+    assert!(reenabled_metrics.enabled);
+    assert!(reenabled_metrics.ready);
+
+    let other_project_token = token_for(vec!["project-a"]);
+    let forbidden = warp::test::request()
+      .path(&route_path.replace("project-a", "project-b"))
+      .header("authorization", format!("Bearer {other_project_token}"))
+      .reply(&route)
+      .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
   }
 
   #[test]
@@ -3449,6 +4193,8 @@ mod tests {
       settings: Arc::new(test_server_config()),
       storage_buckets: Arc::new(HashMap::new()),
       manifest_store: manifest.clone(),
+      auth_verifier: None,
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
     };
 
     let request_snapshot = runtime.snapshot();
@@ -3461,17 +4207,18 @@ mod tests {
       "1.2.3.4".to_string(),
       "1.2.3.4.5".to_string(),
     );
+    let legacy_key = (String::new(), uid);
 
     assert_eq!(
       match &request_snapshot.manifest {
-        WadoManifestSnapshot::Memory(index) => index.instances[&uid].object_key.as_str(),
+        WadoManifestSnapshot::Memory(index) => index.instances[&legacy_key].object_key.as_str(),
         _ => panic!("expected memory manifest snapshot"),
       },
       "opaque/old"
     );
     assert_eq!(
       match &next_request.manifest {
-        WadoManifestSnapshot::Memory(index) => index.instances[&uid].object_key.as_str(),
+        WadoManifestSnapshot::Memory(index) => index.instances[&legacy_key].object_key.as_str(),
         _ => panic!("expected memory manifest snapshot"),
       },
       "opaque/new"
@@ -3480,7 +4227,7 @@ mod tests {
 
   #[test]
   fn sqlite_manifest_replacement_overwrites_deletes_and_rolls_back_on_invalid_input() {
-    let connection = Arc::new(Mutex::new(open_manifest_database(":memory:").unwrap()));
+    let connection = Arc::new(SqliteManifestDb::open(":memory:").unwrap());
     let storage_ids = HashSet::from(["project-store".to_string()]);
     let mut removed_entry = manifest_entry("opaque/removed");
     removed_entry.sop_instance_uid = "1.2.3.4.6".to_string();
@@ -3502,7 +4249,7 @@ mod tests {
 
     let snapshot = WadoManifestSnapshot::Sqlite(connection.clone());
     let updated = WADO_RUNTIME
-      .block_on(snapshot.get((
+      .block_on(snapshot.get(String::new(), (
         "1.2.3".to_string(),
         "1.2.3.4".to_string(),
         "1.2.3.4.5".to_string(),
@@ -3511,7 +4258,7 @@ mod tests {
       .unwrap();
     assert_eq!(updated.object_key, "opaque/new");
     assert!(WADO_RUNTIME
-      .block_on(snapshot.get((
+      .block_on(snapshot.get(String::new(), (
         "1.2.3".to_string(),
         "1.2.3.4".to_string(),
         "1.2.3.4.6".to_string(),
@@ -3527,7 +4274,7 @@ mod tests {
     )
     .unwrap();
     assert!(WADO_RUNTIME
-      .block_on(snapshot.get((
+      .block_on(snapshot.get(String::new(), (
         "1.2.3".to_string(),
         "1.2.3.4".to_string(),
         "1.2.3.4.6".to_string(),
@@ -3546,7 +4293,7 @@ mod tests {
     )
     .is_err());
     let unchanged = WADO_RUNTIME
-      .block_on(snapshot.get((
+      .block_on(snapshot.get(String::new(), (
         "1.2.3".to_string(),
         "1.2.3.4".to_string(),
         "1.2.3.4.5".to_string(),
@@ -3557,9 +4304,223 @@ mod tests {
   }
 
   #[test]
+  fn sqlite_manifest_scopes_identical_uids_to_different_projects() {
+    let connection = Arc::new(SqliteManifestDb::open(":memory:").unwrap());
+    let storage_ids = HashSet::from(["project-store".to_string()]);
+    let mut project_a = manifest_entry("opaque/project-a-instance");
+    project_a.project_id = Some("project-a".to_string());
+    let mut project_b = manifest_entry("opaque/project-b-instance");
+    project_b.project_id = Some("project-b".to_string());
+
+    ingest_sqlite_manifest(&connection, vec![project_a, project_b], &storage_ids, true).unwrap();
+    let snapshot = WadoManifestSnapshot::Sqlite(connection);
+    let uid = (
+      "1.2.3".to_string(),
+      "1.2.3.4".to_string(),
+      "1.2.3.4.5".to_string(),
+    );
+
+    let project_a_entry = WADO_RUNTIME
+      .block_on(snapshot.get("project-a".to_string(), uid.clone()))
+      .unwrap()
+      .unwrap();
+    let project_b_entry = WADO_RUNTIME
+      .block_on(snapshot.get("project-b".to_string(), uid.clone()))
+      .unwrap()
+      .unwrap();
+    assert_eq!(project_a_entry.object_key, "opaque/project-a-instance");
+    assert_eq!(project_b_entry.object_key, "opaque/project-b-instance");
+    assert!(WADO_RUNTIME
+      .block_on(snapshot.get("project-c".to_string(), uid))
+      .unwrap()
+      .is_none());
+  }
+
+  #[test]
+  fn sqlite_replace_all_only_replaces_the_selected_project() {
+    let connection = Arc::new(SqliteManifestDb::open(":memory:").unwrap());
+    let storage_ids = HashSet::from(["project-store".to_string()]);
+    let mut project_a = manifest_entry("opaque/project-a-old");
+    project_a.project_id = Some("project-a".to_string());
+    let mut project_b = manifest_entry("opaque/project-b-old");
+    project_b.project_id = Some("project-b".to_string());
+    ingest_sqlite_manifest(&connection, vec![project_a, project_b], &storage_ids, true).unwrap();
+
+    let mut project_a_replacement = manifest_entry("opaque/project-a-new");
+    project_a_replacement.project_id = Some("project-a".to_string());
+    ingest_sqlite_manifest_for_project(
+      &connection,
+      vec![project_a_replacement],
+      &storage_ids,
+      true,
+      Some("project-a"),
+    )
+    .unwrap();
+    let snapshot = WadoManifestSnapshot::Sqlite(connection);
+    let uid = (
+      "1.2.3".to_string(),
+      "1.2.3.4".to_string(),
+      "1.2.3.4.5".to_string(),
+    );
+
+    assert_eq!(
+      WADO_RUNTIME
+        .block_on(snapshot.get("project-a".to_string(), uid.clone()))
+        .unwrap()
+        .unwrap()
+        .object_key,
+      "opaque/project-a-new"
+    );
+    assert_eq!(
+      WADO_RUNTIME
+        .block_on(snapshot.get("project-b".to_string(), uid))
+        .unwrap()
+        .unwrap()
+        .object_key,
+      "opaque/project-b-old"
+    );
+  }
+
+  #[test]
+  fn sqlite_manifest_migrates_legacy_entries_into_the_default_scope() {
+    let path = std::env::temp_dir().join(format!("wado-manifest-{}.sqlite", uuid::Uuid::new_v4()));
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+      .execute_batch(
+        "CREATE TABLE wado_manifest (
+           study_uid TEXT NOT NULL,
+           series_uid TEXT NOT NULL,
+           sop_uid TEXT NOT NULL,
+           storage_id TEXT NOT NULL,
+           object_key TEXT NOT NULL,
+           version_id TEXT,
+           PRIMARY KEY (study_uid, series_uid, sop_uid)
+         ) WITHOUT ROWID;
+         INSERT INTO wado_manifest VALUES (
+           '1.2.3', '1.2.3.4', '1.2.3.4.5', 'project-store', 'opaque/legacy', NULL
+         );",
+      )
+      .unwrap();
+    drop(legacy);
+
+    let connection = Arc::new(SqliteManifestDb::open(path.to_str().unwrap()).unwrap());
+    assert!(connection.schema_has_table("wado_manifest"));
+    assert!(!connection.schema_has_table("wado_manifest_v2"));
+    assert!(connection.migration_applied(2));
+    assert!(connection.migration_applied(3));
+    let snapshot = WadoManifestSnapshot::Sqlite(connection);
+    let uid = (
+      "1.2.3".to_string(),
+      "1.2.3.4".to_string(),
+      "1.2.3.4.5".to_string(),
+    );
+
+    let entry = WADO_RUNTIME
+      .block_on(snapshot.get(String::new(), uid.clone()))
+      .unwrap()
+      .unwrap();
+    assert_eq!(entry.object_key, "opaque/legacy");
+    assert!(WADO_RUNTIME
+      .block_on(snapshot.get("project-a".to_string(), uid))
+      .unwrap()
+      .is_none());
+    let _ = std::fs::remove_file(path);
+  }
+
+  #[tokio::test]
+  async fn project_manifest_metrics_are_scoped_for_memory_and_sqlite() {
+    let storage_ids = HashSet::from(["project-store".to_string()]);
+    let mut project_a_first = manifest_entry("opaque/project-a-first");
+    project_a_first.project_id = Some("project-a".to_string());
+    let mut project_a_second = manifest_entry("opaque/project-a-second");
+    project_a_second.project_id = Some("project-a".to_string());
+    project_a_second.series_instance_uid = "1.2.3.5".to_string();
+    project_a_second.sop_instance_uid = "1.2.3.5.1".to_string();
+    let mut project_b = manifest_entry("opaque/project-b");
+    project_b.project_id = Some("project-b".to_string());
+    let entries = vec![project_a_first, project_a_second, project_b];
+
+    let index = WadoManifestIndex::build(entries.clone(), &storage_ids).unwrap();
+    let server = WadoServer {
+      port: 0,
+      bind_address: "127.0.0.1".parse().unwrap(),
+      config: test_server_config(),
+      manifest_loaded: AtomicBool::new(true),
+      ingest_batch_count: AtomicU64::new(0),
+      started: AtomicBool::new(false),
+      manifest_ingest_lock: tokio::sync::Mutex::new(()),
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
+      storage_ids: storage_ids.clone(),
+      s3_buckets: Arc::new(HashMap::new()),
+      manifest_store: WadoManifestStore::Memory(Arc::new(RwLock::new(Arc::new(index)))),
+      shutdown_tx: None,
+    };
+
+    let project_a = server
+      .get_project_manifest_metrics("project-a".to_string())
+      .await
+      .unwrap();
+    assert_eq!((project_a.study_count, project_a.series_count, project_a.instance_count), (1.0, 2.0, 2.0));
+    let project_b = server
+      .get_project_manifest_metrics("project-b".to_string())
+      .await
+      .unwrap();
+    assert_eq!((project_b.study_count, project_b.series_count, project_b.instance_count), (1.0, 1.0, 1.0));
+    let unknown_project = server
+      .get_project_manifest_metrics("project-c".to_string())
+      .await
+      .unwrap();
+    assert_eq!((unknown_project.study_count, unknown_project.series_count, unknown_project.instance_count), (0.0, 0.0, 0.0));
+
+    let global = server.get_manifest_metrics().await.unwrap();
+    assert_eq!((global.study_count, global.series_count, global.instance_count), (2.0, 3.0, 3.0));
+
+    let sqlite = Arc::new(SqliteManifestDb::open(":memory:").unwrap());
+    ingest_sqlite_manifest(&sqlite, entries, &storage_ids, true).unwrap();
+    let sqlite_metrics = WadoManifestSnapshot::Sqlite(sqlite)
+      .metrics_for_project("project-a")
+      .await
+      .unwrap();
+    assert_eq!(sqlite_metrics, (1.0, 2.0, 2.0));
+  }
+
+  #[test]
+  fn health_readiness_tracks_listener_lifecycle() {
+    let mut server = WadoServer {
+      port: 0,
+      bind_address: "127.0.0.1".parse().unwrap(),
+      config: test_server_config(),
+      manifest_loaded: AtomicBool::new(true),
+      ingest_batch_count: AtomicU64::new(0),
+      started: AtomicBool::new(false),
+      manifest_ingest_lock: tokio::sync::Mutex::new(()),
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
+      storage_ids: HashSet::new(),
+      s3_buckets: Arc::new(HashMap::new()),
+      manifest_store: WadoManifestStore::Memory(Arc::new(RwLock::new(Arc::new(
+        WadoManifestIndex::default(),
+      )))),
+      shutdown_tx: None,
+    };
+
+    let before_start = server.get_health_status();
+    assert!(before_start.live);
+    assert!(!before_start.ready);
+    server.start().unwrap();
+    let running = server.get_health_status();
+    assert!(running.live);
+    assert!(running.ready);
+
+    server.stop().unwrap();
+    let stopped = server.get_health_status();
+    assert!(stopped.live);
+    assert!(!stopped.ready);
+  }
+
+  #[test]
   fn first_sqlite_server_batch_preserves_existing_catalog_entries() {
     let storage_ids = HashSet::from(["project-store".to_string()]);
-    let connection = Arc::new(Mutex::new(open_manifest_database(":memory:").unwrap()));
+    let connection = Arc::new(SqliteManifestDb::open(":memory:").unwrap());
     ingest_sqlite_manifest(
       &connection,
       vec![manifest_entry("opaque/existing")],
@@ -3586,6 +4547,7 @@ mod tests {
       ingest_batch_count: AtomicU64::new(0),
       started: AtomicBool::new(false),
       manifest_ingest_lock: tokio::sync::Mutex::new(()),
+      disabled_projects: Arc::new(RwLock::new(HashSet::new())),
       storage_ids,
       s3_buckets: Arc::new(HashMap::new()),
       manifest_store: WadoManifestStore::Sqlite(connection),
@@ -3610,6 +4572,7 @@ mod tests {
       settings: Arc::new(test_server_config()),
       storage_buckets: Arc::new(HashMap::new()),
       manifest: WadoManifestSnapshot::Memory(Arc::new(WadoManifestIndex::default())),
+      project_id: String::new(),
     });
 
     let error = load_dicom_file("1.2.3", "1.2.3.4", "1.2.3.4.5", config)
