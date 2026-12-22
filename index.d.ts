@@ -2846,6 +2846,16 @@ export interface ScpEventDetails {
   error?: string
   /** Study completion data with full hierarchy */
   study?: StudyHierarchyData
+  /** Server-resolved project identifier */
+  projectId?: string
+  /** Called AE title used for the association */
+  calledAeTitle?: string
+  /** Calling AE title of the remote peer */
+  callingAeTitle?: string
+  /** Move Originator AE title on a C-MOVE sub-operation */
+  moveOriginatorAeTitle?: string
+  /** Move Originator Message ID on a C-MOVE sub-operation */
+  moveOriginatorMessageId?: number
 }
 
 /**
@@ -3082,12 +3092,26 @@ export declare const enum StoreScpEvent {
 export interface StoreScpOptions {
   /** Enable verbose logging (default: false) */
   verbose?: boolean
-  /** Application Entity title for this SCP (default: "STORE-SCP") */
+  /** @deprecated Use calledAeTitle */
   callingAeTitle?: string
+  /** Called AE title for the shared/global route (default: "STORE-SCP") */
+  calledAeTitle?: string
+  /** Project-specific Called AE routes for direct C-STORE pushes */
+  projectAeRoutes?: Array<StoreScpProjectAeRoute>
+  /** Project-specific Move Originator AE routes for C-MOVE sub-operations */
+  projectMoveAeRoutes?: Array<StoreScpProjectMoveAeRoute>
+  /** Per-project filesystem or S3 storage configurations */
+  projectStorages?: Array<StoreScpProjectStorage>
+  /** PACS Calling AE titles allowed on inbound C-STORE associations to the global C-MOVE route */
+  moveCallingAeTitles?: Array<string>
   /** Enforce strict PDU length limits (default: false) */
   strict?: boolean
   /** Maximum PDU length in bytes (default: 16384) */
   maxPduLength?: number
+  /** Optional timeout in seconds for waiting on incoming association data */
+  readTimeoutSeconds?: number
+  /** Optional timeout in seconds for sending association data */
+  writeTimeoutSeconds?: number
   /** Abstract syntax (SOP Class) acceptance mode (default: 'AllStorage') */
   abstractSyntaxMode?: AbstractSyntaxMode
   /** Custom abstract syntaxes (SOP Class UIDs) to accept when mode is 'Custom' */
@@ -3112,6 +3136,25 @@ export interface StoreScpOptions {
   extractTags?: Array<'AccessionNumber' | 'AcquisitionDate' | 'AcquisitionDateTime' | 'AcquisitionNumber' | 'AcquisitionTime' | 'ActualCardiacTriggerTimePriorToRPeak' | 'ActualFrameDuration' | 'AdditionalPatientHistory' | 'AdmissionID' | 'AdmittingDiagnosesDescription' | 'AnatomicalOrientationType' | 'AnatomicRegionSequence' | 'AnodeTargetMaterial' | 'BeamLimitingDeviceAngle' | 'BitsAllocated' | 'BitsStored' | 'BluePaletteColorLookupTableDescriptor' | 'BodyPartExamined' | 'BodyPartThickness' | 'BranchOfService' | 'BurnedInAnnotation' | 'ChannelSensitivity' | 'CineRate' | 'CollimatorType' | 'Columns' | 'CompressionForce' | 'ContentDate' | 'ContentTime' | 'ContrastBolusAgent' | 'ContrastBolusIngredient' | 'ContrastBolusIngredientConcentration' | 'ContrastBolusRoute' | 'ContrastBolusStartTime' | 'ContrastBolusStopTime' | 'ContrastBolusTotalDose' | 'ContrastBolusVolume' | 'ContrastFlowDuration' | 'ContrastFlowRate' | 'ConvolutionKernel' | 'CorrectedImage' | 'CountsSource' | 'DataCollectionDiameter' | 'DecayCorrection' | 'DeidentificationMethod' | 'DerivationDescription' | 'DetectorTemperature' | 'DeviceSerialNumber' | 'DistanceSourceToDetector' | 'DistanceSourceToPatient' | 'EchoTime' | 'EthnicGroup' | 'Exposure' | 'ExposureInMicroAmpereSeconds' | 'ExposureTime' | 'FilterType' | 'FlipAngle' | 'FocalSpots' | 'FrameDelay' | 'FrameIncrementPointer' | 'FrameOfReferenceUID' | 'FrameTime' | 'GantryAngle' | 'GeneratorPower' | 'GraphicAnnotationSequence' | 'GreenPaletteColorLookupTableDescriptor' | 'HeartRate' | 'HighBit' | 'ImageComments' | 'ImageLaterality' | 'ImageOrientationPatient' | 'ImagePositionPatient' | 'ImagerPixelSpacing' | 'ImageTriggerDelay' | 'ImageType' | 'ImagingFrequency' | 'ImplementationClassUID' | 'ImplementationVersionName' | 'InstanceCreationDate' | 'InstanceCreationTime' | 'InstanceNumber' | 'InstitutionName' | 'IntensifierSize' | 'IssuerOfAdmissionID' | 'KVP' | 'LargestImagePixelValue' | 'LargestPixelValueInSeries' | 'Laterality' | 'LossyImageCompression' | 'LossyImageCompressionMethod' | 'LossyImageCompressionRatio' | 'MagneticFieldStrength' | 'Manufacturer' | 'ManufacturerModelName' | 'MedicalRecordLocator' | 'MilitaryRank' | 'Modality' | 'MultiplexGroupTimeOffset' | 'NameOfPhysiciansReadingStudy' | 'NominalCardiacTriggerDelayTime' | 'NominalInterval' | 'NumberOfFrames' | 'NumberOfSlices' | 'NumberOfTemporalPositions' | 'NumberOfWaveformChannels' | 'NumberOfWaveformSamples' | 'Occupation' | 'OperatorsName' | 'OtherPatientIDs' | 'OtherPatientNames' | 'OverlayBitPosition' | 'OverlayBitsAllocated' | 'OverlayColumns' | 'OverlayData' | 'OverlayOrigin' | 'OverlayRows' | 'OverlayType' | 'PaddleDescription' | 'PatientAge' | 'PatientBirthDate' | 'PatientBreedDescription' | 'PatientComments' | 'PatientID' | 'PatientIdentityRemoved' | 'PatientName' | 'PatientPosition' | 'PatientSex' | 'PatientSize' | 'PatientSpeciesDescription' | 'PatientSupportAngle' | 'PatientTelephoneNumbers' | 'PatientWeight' | 'PerformedProcedureStepDescription' | 'PerformedProcedureStepID' | 'PerformedProcedureStepStartDate' | 'PerformedProcedureStepStartTime' | 'PerformedProtocolCodeSequence' | 'PerformingPhysicianName' | 'PhotometricInterpretation' | 'PhysiciansOfRecord' | 'PixelAspectRatio' | 'PixelPaddingRangeLimit' | 'PixelPaddingValue' | 'PixelRepresentation' | 'PixelSpacing' | 'PlanarConfiguration' | 'PositionerPrimaryAngle' | 'PositionerSecondaryAngle' | 'PositionReferenceIndicator' | 'PreferredPlaybackSequencing' | 'PresentationIntentType' | 'PresentationLUTShape' | 'PrimaryAnatomicStructureSequence' | 'PrivateInformationCreatorUID' | 'ProtocolName' | 'QualityControlImage' | 'RadiationMachineName' | 'RadiationSetting' | 'RadionuclideTotalDose' | 'RadiopharmaceuticalInformationSequence' | 'RadiopharmaceuticalStartDateTime' | 'RadiopharmaceuticalStartTime' | 'RadiopharmaceuticalVolume' | 'ReasonForTheRequestedProcedure' | 'ReceivingApplicationEntityTitle' | 'RecognizableVisualFeatures' | 'RecommendedDisplayFrameRate' | 'ReconstructionDiameter' | 'ReconstructionTargetCenterPatient' | 'RedPaletteColorLookupTableDescriptor' | 'ReferencedBeamNumber' | 'ReferencedImageSequence' | 'ReferencedPatientPhotoSequence' | 'ReferencedPerformedProcedureStepSequence' | 'ReferencedRTPlanSequence' | 'ReferencedSOPClassUID' | 'ReferencedSOPInstanceUID' | 'ReferencedStudySequence' | 'ReferringPhysicianName' | 'RepetitionTime' | 'RequestAttributesSequence' | 'RequestedContrastAgent' | 'RequestedProcedureDescription' | 'RequestedProcedureID' | 'RequestingPhysician' | 'RescaleIntercept' | 'RescaleSlope' | 'RescaleType' | 'ResponsibleOrganization' | 'ResponsiblePerson' | 'ResponsiblePersonRole' | 'Rows' | 'RTImageDescription' | 'RTImageLabel' | 'SamplesPerPixel' | 'SamplingFrequency' | 'ScanningSequence' | 'SendingApplicationEntityTitle' | 'SeriesDate' | 'SeriesDescription' | 'SeriesInstanceUID' | 'SeriesNumber' | 'SeriesTime' | 'SeriesType' | 'SliceLocation' | 'SliceThickness' | 'SmallestImagePixelValue' | 'SmallestPixelValueInSeries' | 'SoftwareVersions' | 'SOPClassUID' | 'SOPInstanceUID' | 'SoundPathLength' | 'SourceApplicationEntityTitle' | 'SourceImageSequence' | 'SpacingBetweenSlices' | 'SpecificCharacterSet' | 'StationName' | 'StudyComments' | 'StudyDate' | 'StudyDescription' | 'StudyID' | 'StudyInstanceUID' | 'StudyTime' | 'TableHeight' | 'TableTopLateralPosition' | 'TableTopLongitudinalPosition' | 'TableTopVerticalPosition' | 'TableType' | 'TemporalPositionIdentifier' | 'TemporalResolution' | 'TextObjectSequence' | 'TimezoneOffsetFromUTC' | 'TransducerFrequency' | 'TransducerType' | 'TransferSyntaxUID' | 'TriggerTime' | 'TriggerTimeOffset' | 'UltrasoundColorDataPresent' | 'Units' | 'VOILUTFunction' | 'WaveformOriginality' | 'WaveformSequence' | 'WindowCenter' | 'WindowCenterWidthExplanation' | 'WindowWidth' | 'XRayTubeCurrent' | (string & {})>
   /** Custom private tags to extract with user-defined names */
   extractCustomTags?: Array<CustomTag>
+}
+
+export interface StoreScpProjectStorage {
+  projectId: string
+  storageBackend?: StorageBackendType
+  s3Config?: S3Config
+  outDir?: string
+}
+
+export interface StoreScpProjectAeRoute {
+  calledAeTitle: string
+  projectId: string
+  allowedCallingAeTitles?: Array<string>
+}
+
+export interface StoreScpProjectMoveAeRoute {
+  moveOriginatorAeTitle: string
+  projectId: string
+  allowedCallingAeTitles?: Array<string>
 }
 
 /** * Events emitted by the DICOM C-STORE SCU client during file transfer operations.
@@ -3242,6 +3285,11 @@ export interface StudyHierarchyData {
   /** Patient + Study level tags only */
   tags?: Record<string, string>
   series: Array<SeriesHierarchyData>
+  projectId?: string
+  calledAeTitle?: string
+  callingAeTitle?: string
+  moveOriginatorAeTitle?: string
+  moveOriginatorMessageId?: number
 }
 
 /** Metadata about a DICOM tag's data type */

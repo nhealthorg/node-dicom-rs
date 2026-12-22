@@ -9,7 +9,7 @@ import { StoreScp } from '@nuxthealth/node-dicom';
 
 const receiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'MY-SCP',
+  calledAeTitle: 'MY-SCP',
     outDir: './dicom-storage',
     verbose: true
 });
@@ -24,6 +24,73 @@ receiver.onFileStored((err, event) => {
 
 receiver.start();
 ```
+
+## Shared Multi-Project Receiver
+
+For the complete end-to-end StoreSCP and MoveScu deployment model, including PACS setup, project isolation, replicas, and security boundaries, see the [Multi-Tenant DICOM Ingestion guide](./multi-tenancy.md).
+
+One `StoreScp` listener can accept direct pushes for multiple projects and C-MOVE sub-operations from a fixed hospital PACS. Configure each project's storage on the server. Direct senders select a project through a project-specific Called AE Title. C-MOVE sub-operations use a static mapping from the Move Originator AE Title to the project; the Message ID is retained as event metadata, not used as a registry key.
+
+```typescript
+const receiver = new StoreScp({
+  port: 11112,
+  calledAeTitle: 'CURATION_SCP',
+  moveCallingAeTitles: ['HOSPITAL_PACS'],
+  projectStorages: [
+    {
+      projectId: 'project-a',
+      storageBackend: 'S3',
+      s3Config: {
+        bucket: 'project-a-dicom',
+        accessKey: process.env.PROJECT_A_S3_ACCESS_KEY!,
+        secretKey: process.env.PROJECT_A_S3_SECRET_KEY!,
+        endpoint: process.env.DICOM_S3_ENDPOINT
+      }
+    },
+    {
+      projectId: 'project-b',
+      storageBackend: 'S3',
+      s3Config: {
+        bucket: 'project-b-dicom',
+        accessKey: process.env.PROJECT_B_S3_ACCESS_KEY!,
+        secretKey: process.env.PROJECT_B_S3_SECRET_KEY!,
+        endpoint: process.env.DICOM_S3_ENDPOINT
+      }
+    }
+  ],
+  projectAeRoutes: [
+    {
+      calledAeTitle: 'CURATION_PRJ_A',
+      projectId: 'project-a',
+      allowedCallingAeTitles: ['IMPORT_SERVICE_A']
+    },
+    {
+      calledAeTitle: 'CURATION_PRJ_B',
+      projectId: 'project-b',
+      allowedCallingAeTitles: ['IMPORT_SERVICE_B']
+    }
+  ],
+  projectMoveAeRoutes: [
+    { moveOriginatorAeTitle: 'PORTAL_PRJ_A', projectId: 'project-a' },
+    { moveOriginatorAeTitle: 'PORTAL_PRJ_B', projectId: 'project-b' }
+  ]
+});
+
+receiver.onFileStored((error, event) => {
+  if (!error) console.log(event.data?.projectId, event.data?.file);
+});
+receiver.start();
+```
+
+`calledAeTitle` is the fixed/global Called AE accepted for C-MOVE sub-operations. Each direct-push route has its own Called AE. The project's `moveOriginatorAeTitle` must match that project's `MoveScu.callingAeTitle`; the clinical PACS returns it in each C-STORE sub-operation. Unknown originator AEs and missing originator fields are rejected, never assigned to a default project. `moveCallingAeTitles` separately allowlists the clinical PACS Calling AE on inbound C-STORE associations. `allowedCallingAeTitles` can further restrict each direct or Move Originator route.
+
+When `projectStorages` is configured, every route must reference one of those project IDs. Project IDs are restricted to ASCII letters, digits, hyphens, and underscores and are included as a storage-key prefix to avoid cross-project collisions. A C-MOVE without a matching static route or project storage receives a failed C-STORE response; it is not silently assigned to a default project. The originator Message ID is required for C-MOVE sub-operations but does not choose the project.
+
+Routes are static configuration, so `MoveScu` and `StoreScp` do not need to run in the same Node.js process. Replicas using the same route configuration can receive C-MOVE sub-operations without shared job state or routing affinity.
+
+The current receiver validates Calling AE and, optionally, the source IP. AE Titles are not cryptographic identities. Keep the DICOM port on a trusted network and apply firewall rules; this API does not configure DICOM TLS.
+
+Optional `readTimeoutSeconds` and `writeTimeoutSeconds` bound how long an association read or write may wait. They help release connections stalled by an unresponsive peer or blocked network. They are unset by default to preserve existing behavior; a timeout terminates the association and the sender should treat the transfer as failed. These are per-I/O timeouts, not a maximum study duration.
 
 ## Configuration Options
 
@@ -61,17 +128,15 @@ port: 8042  // Orthanc default
 
 ### Optional Options
 
-#### callingAeTitle
+#### calledAeTitle
 
 **Type:** `string` (optional)  
 **Default:** `'STORE-SCP'`
 
-Your Application Entity (AE) Title - identifies this SCP server to remote SCU clients.
+The Called AE Title accepted for this SCP. In a shared receiver this is the global AE used by the hospital PACS for C-MOVE sub-operations.
 
 ```typescript
-callingAeTitle: 'HOSPITAL-PACS'
-callingAeTitle: 'RESEARCH-SCP'
-callingAeTitle: 'ARCHIVE-01'
+calledAeTitle: 'CURATION_SCP'
 ```
 
 **Constraints:**
@@ -85,7 +150,17 @@ callingAeTitle: 'ARCHIVE-01'
 - Helps with logging and identifying which server received data
 - Some sending systems validate AE titles before transmitting
 
-**Important:** This is YOUR AE title (the server), not the remote client's.
+`callingAeTitle` remains available as a deprecated compatibility alias. New integrations should use `calledAeTitle`.
+
+#### projectStorages, projectAeRoutes, and projectMoveAeRoutes
+
+`projectStorages` maps a server-controlled project ID to a filesystem or S3 destination. `projectAeRoutes` maps direct-push Called AE Titles to those project IDs. `projectMoveAeRoutes` maps each project's MoveSCU Calling AE, reported by the PACS as Move Originator AE, to its project. See [Shared Multi-Project Receiver](#shared-multi-project-receiver) for a complete configuration.
+
+#### moveCallingAeTitles
+
+**Type:** `string[]` (required with `projectMoveAeRoutes`)
+
+Calling AE Titles allowed for inbound C-STORE associations to the global C-MOVE Called AE. These are the remote PACS sender AEs, not the MoveSCU originator AEs. Originator-to-project mapping is defined separately by `projectMoveAeRoutes`.
 
 #### outDir
 
@@ -349,6 +424,24 @@ maxPduLength: 65536   // ~45% faster (on fast LAN)
 - Remote SCU must support the PDU size
 - Some older implementations only support 16 KB
 - Network must handle larger packets without fragmentation
+
+#### readTimeoutSeconds and writeTimeoutSeconds
+
+**Type:** `number` (optional, seconds)
+
+Set a read timeout to bound waits for incoming DICOM association data, and a write timeout to bound blocked response writes. Both must be greater than zero when set. No timeout is applied when an option is omitted.
+
+```typescript
+const receiver = new StoreScp({
+  port: 11112,
+  calledAeTitle: 'CURATION_SCP',
+  readTimeoutSeconds: 120,
+  writeTimeoutSeconds: 30,
+  outDir: './dicom-storage'
+});
+```
+
+These timeouts apply to individual network I/O operations, not the duration of a complete study transfer. A timeout ends the association; choose values that allow for expected network pauses and transfer rates.
 
 #### verbose
 
@@ -918,7 +1011,7 @@ const minimalReceiver = new StoreScp({
 // Standard configuration (production)
 const standardReceiver = new StoreScp({
     port: 11112,
-    callingAeTitle: 'HOSPITAL-PACS',
+    calledAeTitle: 'HOSPITAL-PACS',
     outDir: '/var/dicom/archive',
     storageBackend: 'Filesystem',
     verbose: false,
@@ -933,7 +1026,7 @@ const standardReceiver = new StoreScp({
 // High-performance configuration (S3 storage)
 const s3Receiver = new StoreScp({
     port: 104,
-    callingAeTitle: 'CLOUD-PACS',
+    calledAeTitle: 'CLOUD-PACS',
     storageBackend: 'S3',
     s3Config: {
         bucket: process.env.S3_BUCKET,
@@ -956,7 +1049,7 @@ const s3Receiver = new StoreScp({
 // Modality-specific (CT/MR only)
 const ctMrReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'CT-MR-SCP',
+    calledAeTitle: 'CT-MR-SCP',
     outDir: './dicom-storage',
     abstractSyntaxMode: 'Custom',
     abstractSyntaxes: [
@@ -976,7 +1069,7 @@ const ctMrReceiver = new StoreScp({
 // Uncompressed-only (fast processing)
 const uncompressedReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'FAST-SCP',
+    calledAeTitle: 'FAST-SCP',
     outDir: './dicom-storage',
     transferSyntaxMode: 'UncompressedOnly',
     maxPduLength: 65536,
@@ -988,7 +1081,7 @@ const uncompressedReceiver = new StoreScp({
 // Custom transfer syntaxes (uncompressed + JPEG 2000)
 const customTransferReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'CUSTOM-SCP',
+    calledAeTitle: 'CUSTOM-SCP',
     outDir: './dicom-storage',
     transferSyntaxMode: 'Custom',
     transferSyntaxes: [
@@ -1001,7 +1094,7 @@ const customTransferReceiver = new StoreScp({
 // Research configuration (with custom tags)
 const researchReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'RESEARCH-SCP',
+    calledAeTitle: 'RESEARCH-SCP',
     outDir: './research-data',
     extractTags: [
         'PatientID', 'StudyDate', 'Modality',
@@ -1020,7 +1113,7 @@ const researchReceiver = new StoreScp({
 // Debugging configuration
 const debugReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'DEBUG-SCP',
+    calledAeTitle: 'DEBUG-SCP',
     outDir: './debug-storage',
     storeWithFileMeta: true,  // Preserve exact file structure
     verbose: true,             // See all protocol details
@@ -1130,7 +1223,7 @@ outDir: './dicom-storage'  // Verify permissions
 **Connection Rejected**
 ```typescript
 // Check: Calling AE title matches sender expectations
-callingAeTitle: 'EXPECTED-NAME'
+calledAeTitle: 'EXPECTED-NAME'
 
 // Enable verbose to see rejection reason
 verbose: true
@@ -1217,7 +1310,7 @@ const tagSets = getCommonTagSets();
 
 const receiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'MY-SCP',
+    calledAeTitle: 'MY-SCP',
     outDir: './dicom-storage',
     extractTags: tagSets.default  // Extract 42 common tags
 });
@@ -1242,7 +1335,7 @@ const tagSets = getCommonTagSets();
 // CT receiver with CT-specific parameters
 const ctReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'CT-SCP',
+    calledAeTitle: 'CT-SCP',
     outDir: './ct-storage',
     extractTags: combineTags([
         tagSets.default,
@@ -1263,7 +1356,7 @@ ctReceiver.onFileStored((err, event) => {
 // MR receiver with MR-specific parameters
 const mrReceiver = new StoreScp({
     port: 4447,
-    callingAeTitle: 'MR-SCP',
+    calledAeTitle: 'MR-SCP',
     outDir: './mr-storage',
     extractTags: combineTags([
         tagSets.default,
@@ -1336,7 +1429,7 @@ const sopClasses = getCommonSopClasses();
 // Accept only CT images
 const ctReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'CT-SCP',
+    calledAeTitle: 'CT-SCP',
     outDir: './ct-storage',
     abstractSyntaxMode: 'Custom',
     abstractSyntaxes: sopClasses.ct
@@ -1345,7 +1438,7 @@ const ctReceiver = new StoreScp({
 // Accept CT and MR
 const crossModalityReceiver = new StoreScp({
     port: 4447,
-    callingAeTitle: 'CROSS-SCP',
+    calledAeTitle: 'CROSS-SCP',
     outDir: './multimodal-storage',
     abstractSyntaxMode: 'Custom',
     abstractSyntaxes: [...sopClasses.ct, ...sopClasses.mr]
@@ -1375,7 +1468,7 @@ const transferSyntaxes = getCommonTransferSyntaxes();
 // Accept only uncompressed images
 const uncompressedReceiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'UNCOMP-SCP',
+    calledAeTitle: 'UNCOMP-SCP',
     outDir: './uncompressed',
     transferSyntaxMode: 'Custom',
     transferSyntaxes: transferSyntaxes.uncompressed
@@ -1384,7 +1477,7 @@ const uncompressedReceiver = new StoreScp({
 // Accept lossless only
 const losslessReceiver = new StoreScp({
     port: 4447,
-    callingAeTitle: 'LOSSLESS-SCP',
+    calledAeTitle: 'LOSSLESS-SCP',
     outDir: './lossless-storage',
     transferSyntaxMode: 'Custom',
     transferSyntaxes: [
@@ -1437,7 +1530,7 @@ const customTags = [
 
 const receiver = new StoreScp({
     port: 4446,
-    callingAeTitle: 'MY-SCP',
+    calledAeTitle: 'MY-SCP',
     outDir: './received',
     extractTags: ['PatientName', 'StudyDate', 'Modality'],
     extractCustomTags: customTags
@@ -1768,7 +1861,7 @@ const db = new AnonymizationDB();
 
 const receiver = new StoreScp({
   port: 11115,
-  callingAeTitle: 'ANON-SCP',
+  calledAeTitle: 'ANON-SCP',
   outDir: './anonymized-storage',
   storeWithFileMeta: true,
   extractTags: [
@@ -2106,7 +2199,7 @@ const transferSyntaxes = getCommonTransferSyntaxes();
 const receiver = new StoreScp({
     // Network
     port: 4446,
-    callingAeTitle: 'HOSPITAL-SCP',
+    calledAeTitle: 'HOSPITAL-SCP',
     maxPduLength: 32768,
     
     // Storage

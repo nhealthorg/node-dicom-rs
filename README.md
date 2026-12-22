@@ -431,6 +431,7 @@ For more details, see the [QIDO-RS Guide](./docs/wado-rs.md).
 For detailed documentation, see:
 
 - **[StoreScp Guide](./docs/storescp.md)** - Receiving DICOM files, tag extraction, storage backends, async tag modification
+- **[Multi-Tenant DICOM Ingestion](./docs/multi-tenancy.md)** - Route direct C-STORE and C-MOVE transfers into project-specific storage
 - **[StoreScu Guide](./docs/storescu.md)** - Sending DICOM files, transfer syntaxes, batch operations
 - **[FindScu Guide](./docs/findscu.md)** - Querying DICOM archives with C-FIND, query models, callbacks
 - **[MoveScu Guide](./docs/movescu.md)** - Retrieving studies with C-MOVE, progress tracking, destination configuration

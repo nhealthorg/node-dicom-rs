@@ -238,7 +238,6 @@ impl MoveScu {
         
         let on_sub_operation: Option<ThreadsafeFunction<MoveSubOperationEvent>> = options.get("onSubOperation")?;
         let on_completed: Option<ThreadsafeFunction<MoveCompletedEvent>> = options.get("onCompleted")?;
-
         Ok(AsyncTask::new(MoveHandler {
             addr: self.addr.clone(),
             calling_ae_title: self.calling_ae_title.clone(),

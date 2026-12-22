@@ -131,6 +131,11 @@ struct StudyHierarchy {
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<HashMap<String, String>>,
     series: Vec<SeriesHierarchy>,
+    project_id: Option<String>,
+    called_ae_title: Option<String>,
+    calling_ae_title: Option<String>,
+    move_originator_ae_title: Option<String>,
+    move_originator_message_id: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -249,7 +254,7 @@ pub async fn run_store_async(
 ) -> Result<(), Whatever> {
     // Access fields directly instead of destructuring due to #[napi] wrapper
     let verbose = &args.verbose;
-    let calling_ae_title = &args.calling_ae_title;
+    let calling_ae_title = &args.called_ae_title;
     let strict = &args.strict;
     let max_pdu_length = &args.max_pdu_length;
     let out_dir = &args.out_dir;
@@ -266,10 +271,16 @@ pub async fn run_store_async(
     let on_before_store = &args.on_before_store;
 
     let mut options = dicom_ul::association::ServerAssociationOptions::new()
-        .accept_any()
+        .ae_access_control(args.access_control())
         .ae_title(calling_ae_title)
         .strict(*strict)
         .max_pdu_length(*max_pdu_length);
+    if let Some(timeout_seconds) = args.read_timeout_seconds {
+        options = options.read_timeout(Duration::from_secs(timeout_seconds.into()));
+    }
+    if let Some(timeout_seconds) = args.write_timeout_seconds {
+        options = options.write_timeout(Duration::from_secs(timeout_seconds.into()));
+    }
 
     // Configure abstract syntaxes based on mode
     use crate::storescp::{AbstractSyntaxMode, TransferSyntaxMode};
@@ -341,6 +352,8 @@ pub async fn run_store_async(
     );
 
     let peer_title = association.peer_ae_title().to_string();
+    let called_ae_title = association.called_ae_title().to_string();
+    let peer_address = peer_addr.map(|address| address.ip().to_string());
     inner(
         association,
         *verbose,
@@ -353,6 +366,9 @@ pub async fn run_store_async(
         extract_tags,
         extract_custom_tags,
         on_before_store,
+        &called_ae_title,
+        &peer_title,
+        peer_address.as_deref(),
         on_file_stored,
         on_study_completed,
     )
@@ -383,6 +399,9 @@ async fn inner(
     extract_tags: &[String],
     extract_custom_tags: &[CustomTag],
     on_before_store: &Option<(Arc<napi::threadsafe_function::ThreadsafeFunction<String, napi::bindgen_prelude::Promise<String>>>, bool)>,
+    called_ae_title: &str,
+    calling_ae_title: &str,
+    peer_address: Option<&str>,
     on_file_stored: impl Fn(ScpEventDetails) + Send + 'static,
     on_study_completed: Arc<Mutex<dyn Fn(StudyHierarchyData) + Send + 'static>>
 ) -> Result<(), Whatever>
@@ -394,17 +413,7 @@ async fn inner(
     let mut sop_class_uid = "".to_string();
     let mut sop_instance_uid = "".to_string();
 
-    // --- Storage backend selection ---
-    let storage_backend: Box<dyn StorageBackend> = match storage_backend {
-        crate::storescp::StorageBackendType::Filesystem => {
-            Box::new(FilesystemBackend { out_dir: out_dir.clone().unwrap() })
-        },
-        crate::storescp::StorageBackendType::S3 => {
-            let config = s3_config.clone().expect("S3 config required for S3 backend");
-            let bucket = build_s3_bucket(&config);
-            Box::new(S3Backend { bucket })
-        },
-    };
+    let mut pending_route: Option<(String, Option<String>, Option<u16>)> = None;
 
     loop {
         match association.receive().await {
@@ -486,6 +495,31 @@ async fn inner(
                                             "could not retrieve Affected SOP Instance UID",
                                         )?
                                         .to_string();
+
+                                    let direct_route = args.project_ae_routes.iter()
+                                        .find(|route| route.called_ae_title == called_ae_title);
+                                    let originator_ae_title = obj
+                                        .element(tags::MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE)
+                                        .ok()
+                                        .and_then(|element| element.to_str().ok())
+                                        .map(|value| value.trim_end_matches(|character| character == '\0' || character == ' ').to_string());
+                                    let originator_message_id = obj
+                                        .element(tags::MOVE_ORIGINATOR_MESSAGE_ID)
+                                        .ok()
+                                        .and_then(|element| element.to_int::<u16>().ok());
+                                    let move_route = originator_ae_title.as_deref().and_then(|originator| {
+                                        args.project_move_ae_routes.iter()
+                                            .find(|route| route.move_originator_ae_title == originator)
+                                    });
+                                    pending_route = crate::storescp::resolve_ingress_route(
+                                        called_ae_title,
+                                        &args.called_ae_title,
+                                        direct_route,
+                                        move_route,
+                                        originator_ae_title.as_deref(),
+                                        originator_message_id,
+                                        calling_ae_title,
+                                    );
                                 }
                                 instance_buffer.clear();
                             } else if data_value.value_type == PDataValueType::Data
@@ -506,6 +540,16 @@ async fn inner(
                                     TransferSyntaxRegistry.get(ts).unwrap(),
                                 )
                                 .whatever_context("failed to read DICOM data object")?;
+                                let route_has_storage = pending_route.as_ref().is_some_and(|route| {
+                                    args.project_storages.iter().any(|storage| storage.project_id == route.0)
+                                });
+                                if !route_has_storage && (!args.project_storages.is_empty() || pending_route.is_some()) {
+                                    send_cstore_response(&mut association, data_value.presentation_context_id,
+                                        msgid, &sop_class_uid, &sop_instance_uid, 0xA700).await?;
+                                    instance_buffer.clear();
+                                    pending_route = None;
+                                    continue;
+                                }
                                 // Extract metadata as flat tags BEFORE saving
                                 let mut tags = if !extract_tags.is_empty() || !extract_custom_tags.is_empty() {
                                     Some(extract_tags_flat(&obj, extract_tags, extract_custom_tags))
@@ -588,7 +632,40 @@ async fn inner(
                                         msgid, &sop_class_uid, &sop_instance_uid, 0xC000).await?;
                                     continue;
                                 };
-                                let mut file_path = PathBuf::from(out_dir.as_ref().expect("Output directory must be set"));
+                                let project_id = pending_route.as_ref().map(|route| route.0.as_str());
+                                let move_originator_ae_title = pending_route.as_ref()
+                                    .and_then(|route| route.1.as_deref());
+                                let move_originator_message_id = pending_route.as_ref()
+                                    .and_then(|route| route.2);
+                                let project_storage = project_id.and_then(|project_id| {
+                                    args.project_storages.iter().find(|storage| storage.project_id == project_id)
+                                });
+                                let selected_backend = project_storage
+                                    .map(|storage| &storage.storage_backend)
+                                    .unwrap_or(storage_backend);
+                                let selected_s3_config = project_storage
+                                    .and_then(|storage| storage.s3_config.as_ref())
+                                    .or(s3_config.as_ref());
+                                let selected_out_dir = project_storage
+                                    .and_then(|storage| storage.out_dir.as_ref())
+                                    .or(out_dir.as_ref());
+                                let storage_backend: Box<dyn StorageBackend> = match selected_backend {
+                                    crate::storescp::StorageBackendType::Filesystem => {
+                                        Box::new(FilesystemBackend {
+                                            out_dir: selected_out_dir.cloned().unwrap_or_else(|| ".".to_string()),
+                                        })
+                                    },
+                                    crate::storescp::StorageBackendType::S3 => {
+                                        let config = selected_s3_config.cloned()
+                                            .whatever_context("S3 config missing for resolved project")?;
+                                        let bucket = build_s3_bucket(&config);
+                                        Box::new(S3Backend { bucket })
+                                    },
+                                };
+                                let mut file_path = PathBuf::from(selected_out_dir.map(String::as_str).unwrap_or("."));
+                                if let Some(project_id) = project_id {
+                                    file_path.push(project_id);
+                                }
                                 file_path.push(&study_instance_uid);
                                 file_path.push(&series_instance_uid);
                                 file_path.push(format!("{stored_sop_instance_uid}.dcm"));
@@ -613,15 +690,15 @@ async fn inner(
                                     // Write dataset-only (more efficient, standard for PACS)
                                     file_obj.write_dataset_with_ts(&mut dicom_bytes, TransferSyntaxRegistry.get(ts).unwrap()).whatever_context("could not serialize DICOM object")?;
                                 }
-                                let storage_key = file_path.strip_prefix(std::path::Path::new(out_dir.as_ref().unwrap()))
+                                let storage_key = file_path.strip_prefix(std::path::Path::new(selected_out_dir.map(String::as_str).unwrap_or(".")))
                                     .unwrap_or(&file_path)
                                     .to_string_lossy()
                                     .replace('\\', "/");
                                 storage_backend.store_file(&storage_key, &dicom_bytes).await.whatever_context("failed to store file")?;
                                 info!("Stored {}", storage_key);
-                                let file_path_str = match &args.storage_backend {
+                                let file_path_str = match selected_backend {
                                     crate::storescp::StorageBackendType::Filesystem => file_path.display().to_string(),
-                                    crate::storescp::StorageBackendType::S3 => format!("s3://{}/{}", args.s3_config.as_ref().unwrap().bucket, storage_key),
+                                    crate::storescp::StorageBackendType::S3 => format!("s3://{}/{}", selected_s3_config.unwrap().bucket, storage_key),
                                 };
 
 
@@ -636,6 +713,11 @@ async fn inner(
                                     tags,
                                     error: None,
                                     study: None,
+                                    project_id: project_id.map(str::to_string),
+                                    called_ae_title: Some(called_ae_title.to_string()),
+                                    calling_ae_title: Some(calling_ae_title.to_string()),
+                                    move_originator_ae_title: move_originator_ae_title.map(str::to_string),
+                                    move_originator_message_id,
                                 });
 
                                 // Update global study store with hierarchy
@@ -672,10 +754,16 @@ async fn inner(
                                         None
                                     };
                                     
-                                    let study = store.entry(study_instance_uid.clone()).or_insert_with(|| StudyHierarchy {
+                                    let study_store_key = format!("{}:{}", project_id.unwrap_or("legacy"), study_instance_uid);
+                                    let study = store.entry(study_store_key.clone()).or_insert_with(|| StudyHierarchy {
                                         study_instance_uid: study_instance_uid.clone(),
                                         tags: study_tags.clone(),
                                         series: Vec::new(),
+                                        project_id: project_id.map(str::to_string),
+                                        called_ae_title: Some(called_ae_title.to_string()),
+                                        calling_ae_title: Some(calling_ae_title.to_string()),
+                                        move_originator_ae_title: move_originator_ae_title.map(str::to_string),
+                                        move_originator_message_id,
                                     });
 
                                     let series_entry = study.series.iter_mut().find(|s| s.series_instance_uid == series_instance_uid);
@@ -705,8 +793,9 @@ async fn inner(
                                 // Ensure the sleep task is only created once for a study
                                 {
                                     let store = STUDY_STORE.lock().await;
-                                    if store.get(&study_instance_uid).is_some() {
-                                        let study_instance_uid_clone = study_instance_uid.clone();
+                                    let study_store_key = format!("{}:{}", project_id.unwrap_or("legacy"), study_instance_uid);
+                                    if store.get(&study_store_key).is_some() {
+                                        let study_instance_uid_clone = study_store_key;
                                         let on_study_completed_clone = Arc::clone(&on_study_completed);
                                         tokio::spawn(async move {
                                             sleep(study_timeout_duration).await;
@@ -737,6 +826,11 @@ async fn inner(
                                                     study_instance_uid: study.study_instance_uid,
                                                     tags: study.tags,
                                                     series: series_data,
+                                                    project_id: study.project_id,
+                                                    called_ae_title: study.called_ae_title,
+                                                    calling_ae_title: study.calling_ae_title,
+                                                    move_originator_ae_title: study.move_originator_ae_title,
+                                                    move_originator_message_id: study.move_originator_message_id,
                                                 };
                                                 
                                                 on_study_completed(study_hierarchy_data);

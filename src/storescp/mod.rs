@@ -1,6 +1,6 @@
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 
@@ -13,6 +13,8 @@ use tokio::runtime::Runtime;
 use dicom_core::{dicom_value, DataElement, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{InMemDicomObject, StandardDataDictionary};
+use dicom_ul::association::server::AccessControl;
+use dicom_ul::pdu::{AssociationRJServiceUserReason, UserIdentity};
 
 mod sop_classes;
 
@@ -28,6 +30,184 @@ type EventReceiver = broadcast::Receiver<(StoreScpEvent, ScpEventData)>;
 lazy_static::lazy_static! {
     static ref EVENT_CHANNEL: (EventSender, EventReceiver) = broadcast::channel(100);
     static ref RUNTIME: Runtime = Runtime::new().unwrap();
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectStorage {
+    pub project_id: String,
+    pub storage_backend: StorageBackendType,
+    pub s3_config: Option<S3Config>,
+    pub out_dir: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectAeRoute {
+    pub called_ae_title: String,
+    pub project_id: String,
+    pub allowed_calling_ae_titles: HashSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectMoveAeRoute {
+    pub move_originator_ae_title: String,
+    pub project_id: String,
+    pub allowed_calling_ae_titles: HashSet<String>,
+}
+
+pub(crate) fn valid_ae_title(value: &str) -> bool {
+    !value.is_empty() && value.is_ascii() && value.len() <= 16 && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn valid_project_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+}
+
+pub(crate) fn resolve_ingress_route(
+    called_ae_title: &str,
+    global_called_ae_title: &str,
+    direct_route: Option<&ProjectAeRoute>,
+    move_route: Option<&ProjectMoveAeRoute>,
+    move_originator_ae_title: Option<&str>,
+    move_originator_message_id: Option<u16>,
+    calling_ae_title: &str,
+) -> Option<(String, Option<String>, Option<u16>)> {
+    if called_ae_title == global_called_ae_title {
+        let originator_ae_title = move_originator_ae_title?;
+        let originator_message_id = move_originator_message_id?;
+        let route = move_route?;
+        if route.move_originator_ae_title != originator_ae_title
+            || (!route.allowed_calling_ae_titles.is_empty()
+                && !route.allowed_calling_ae_titles.contains(calling_ae_title))
+        {
+            return None;
+        }
+        return Some((
+            route.project_id.clone(),
+            Some(originator_ae_title.to_string()),
+            Some(originator_message_id),
+        ));
+    }
+
+    if move_originator_ae_title.is_some() || move_originator_message_id.is_some() {
+        return None;
+    }
+
+    direct_route.map(|route| (route.project_id.clone(), None, None))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScpAccessControl {
+    global_called_ae_title: String,
+    move_calling_ae_titles: HashSet<String>,
+    project_routes: HashMap<String, HashSet<String>>,
+    allow_legacy_global_route: bool,
+}
+
+impl AccessControl for ScpAccessControl {
+    fn check_access(
+        &self,
+        _this_ae_title: &str,
+        calling_ae_title: &str,
+        called_ae_title: &str,
+        _user_identity: Option<&UserIdentity>,
+    ) -> Result<(), AssociationRJServiceUserReason> {
+        if called_ae_title == self.global_called_ae_title {
+            if self.allow_legacy_global_route
+                || self.move_calling_ae_titles.is_empty()
+                || self.move_calling_ae_titles.contains(calling_ae_title)
+            {
+                return Ok(());
+            }
+            return Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized);
+        }
+
+        match self.project_routes.get(called_ae_title) {
+            Some(allowed_calling_ae_titles)
+                if allowed_calling_ae_titles.is_empty()
+                    || allowed_calling_ae_titles.contains(calling_ae_title) => Ok(()),
+            Some(_) => Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized),
+            None => Err(AssociationRJServiceUserReason::CalledAETitleNotRecognized),
+        }
+    }
+}
+
+impl StoreScp {
+    pub(crate) fn access_control(&self) -> ScpAccessControl {
+        ScpAccessControl {
+            global_called_ae_title: self.called_ae_title.clone(),
+            move_calling_ae_titles: self.move_calling_ae_titles.clone(),
+            project_routes: self.project_ae_routes.iter().map(|route| {
+                (route.called_ae_title.clone(), route.allowed_calling_ae_titles.clone())
+            }).collect(),
+            allow_legacy_global_route: self.project_storages.is_empty()
+                && self.project_ae_routes.is_empty(),
+        }
+    }
+
+    fn validate_configuration(&self) -> napi::Result<()> {
+        if !valid_ae_title(&self.called_ae_title) {
+            return Err(napi::Error::from_reason("calledAeTitle must be 1-16 characters"));
+        }
+
+        let mut project_ids = HashSet::new();
+        for storage in &self.project_storages {
+            if !valid_project_id(&storage.project_id) || !project_ids.insert(storage.project_id.as_str()) {
+                return Err(napi::Error::from_reason("projectStorages must contain unique projectId values of 1-64 ASCII letters, digits, hyphens, or underscores"));
+            }
+            match storage.storage_backend {
+                StorageBackendType::S3 if storage.s3_config.is_none() => {
+                    return Err(napi::Error::from_reason("s3Config is required for every project using S3 storage"));
+                }
+                StorageBackendType::Filesystem if storage.out_dir.is_none() => {
+                    return Err(napi::Error::from_reason("outDir is required for every project using filesystem storage"));
+                }
+                _ => {}
+            }
+        }
+
+        let mut called_aes = HashSet::from([self.called_ae_title.as_str()]);
+        for route in &self.project_ae_routes {
+            if !valid_ae_title(&route.called_ae_title) || !called_aes.insert(route.called_ae_title.as_str()) {
+                return Err(napi::Error::from_reason("projectAeRoutes must contain unique valid calledAeTitle values distinct from the global calledAeTitle"));
+            }
+            if !project_ids.contains(route.project_id.as_str()) {
+                return Err(napi::Error::from_reason("every projectAeRoute must reference a configured projectStorage"));
+            }
+            if route.allowed_calling_ae_titles.iter().any(|title| !valid_ae_title(title)) {
+                return Err(napi::Error::from_reason("allowedCallingAeTitles must contain valid AE titles"));
+            }
+        }
+
+        let mut move_originator_aes = HashSet::new();
+        for route in &self.project_move_ae_routes {
+            if !valid_ae_title(&route.move_originator_ae_title)
+                || !move_originator_aes.insert(route.move_originator_ae_title.as_str())
+            {
+                return Err(napi::Error::from_reason("projectMoveAeRoutes must contain unique valid moveOriginatorAeTitle values"));
+            }
+            if !project_ids.contains(route.project_id.as_str()) {
+                return Err(napi::Error::from_reason("every projectMoveAeRoute must reference a configured projectStorage"));
+            }
+            if route.allowed_calling_ae_titles.iter().any(|title| !valid_ae_title(title)) {
+                return Err(napi::Error::from_reason("projectMoveAeRoutes allowedCallingAeTitles must contain valid AE titles"));
+            }
+        }
+
+        if !self.project_move_ae_routes.is_empty() && self.move_calling_ae_titles.is_empty() {
+            return Err(napi::Error::from_reason("moveCallingAeTitles is required when projectMoveAeRoutes are configured"));
+        }
+        if self.move_calling_ae_titles.iter().any(|title| !valid_ae_title(title)) {
+            return Err(napi::Error::from_reason("moveCallingAeTitles must contain valid AE titles"));
+        }
+        if self.read_timeout_seconds == Some(0) || self.write_timeout_seconds == Some(0) {
+            return Err(napi::Error::from_reason("readTimeoutSeconds and writeTimeoutSeconds must be greater than zero"));
+        }
+        Ok(())
+    }
 }
 
 /**
@@ -96,15 +276,26 @@ pub struct StoreScp {
     /// Verbose mode
     // short = 'v', long = "verbose"
     pub(crate) verbose: bool,
-    /// Calling Application Entity title
-    // long = "calling-ae-title", default_value = "STORE-SCP"
-    pub(crate) calling_ae_title: String,
+    /// Called Application Entity title for the shared/global route
+    pub(crate) called_ae_title: String,
+    /// Additional project-specific Called AE routes
+    pub(crate) project_ae_routes: Vec<ProjectAeRoute>,
+    /// Project-specific Move Originator AE routes
+    pub(crate) project_move_ae_routes: Vec<ProjectMoveAeRoute>,
+    /// Per-project storage configuration
+    pub(crate) project_storages: Vec<ProjectStorage>,
+    /// PACS Calling AE titles allowed on inbound C-STORE associations to the global C-MOVE route
+    pub(crate) move_calling_ae_titles: HashSet<String>,
     /// Enforce max pdu length
     // short = 's', long = "strict"
     pub(crate) strict: bool,
     /// Maximum PDU length
     // short = 'm', long = "max-pdu-length", default_value = "16384"
     pub(crate) max_pdu_length: u32,
+    /// Optional timeout in seconds for waiting on incoming association data
+    pub(crate) read_timeout_seconds: Option<u32>,
+    /// Optional timeout in seconds for sending association data
+    pub(crate) write_timeout_seconds: Option<u32>,
     /// Which port to listen on
     // short, default_value = "11111"
     pub(crate) port: u16,
@@ -219,6 +410,16 @@ pub struct ScpEventDetails {
     pub error: Option<String>,
     /// Study completion data with full hierarchy
     pub study: Option<StudyHierarchyData>,
+    /// Server-resolved project identifier
+    pub project_id: Option<String>,
+    /// Called AE title used for the association
+    pub called_ae_title: Option<String>,
+    /// Calling AE title of the remote peer
+    pub calling_ae_title: Option<String>,
+    /// Move Originator AE title for C-MOVE sub-operations
+    pub move_originator_ae_title: Option<String>,
+    /// Move Originator Message ID for C-MOVE sub-operations
+    pub move_originator_message_id: Option<u16>,
 }
 
 /// Study hierarchy data for OnStudyCompleted event
@@ -229,6 +430,11 @@ pub struct StudyHierarchyData {
     /// Patient + Study level tags only
     pub tags: Option<HashMap<String, String>>,
     pub series: Vec<SeriesHierarchyData>,
+    pub project_id: Option<String>,
+    pub called_ae_title: Option<String>,
+    pub calling_ae_title: Option<String>,
+    pub move_originator_ae_title: Option<String>,
+    pub move_originator_message_id: Option<u16>,
 }
 
 /// Tags wrapper for onBeforeStore callback
@@ -275,7 +481,7 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
   let listener = tokio::net::TcpListener::bind(listen_addr).await?;
   info!(
       "{} listening on: tcp://{}",
-      &args.calling_ae_title, listen_addr
+      &args.called_ae_title, listen_addr
   );
 
   StoreScp::emit_event(StoreScpEvent::OnServerStarted, ScpEventData {
@@ -298,9 +504,15 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
 
               let args = StoreScp {
                   verbose: args.verbose,
-                  calling_ae_title: args.calling_ae_title.clone(),
+                  called_ae_title: args.called_ae_title.clone(),
+                  project_ae_routes: args.project_ae_routes.clone(),
+                  project_move_ae_routes: args.project_move_ae_routes.clone(),
+                  project_storages: args.project_storages.clone(),
+                  move_calling_ae_titles: args.move_calling_ae_titles.clone(),
                   strict: args.strict,
                   max_pdu_length: args.max_pdu_length,
+                  read_timeout_seconds: args.read_timeout_seconds,
+                  write_timeout_seconds: args.write_timeout_seconds,
                   port: args.port,
                   out_dir: args.out_dir.clone(),
                   study_timeout: args.study_timeout,
@@ -327,7 +539,7 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                               message: "File stored successfully".to_string(),
                               data: Some(event_details),
                           });
-                      }, Arc::new(Mutex::new(move |study_hierarchy| {
+                      }, Arc::new(Mutex::new(move |study_hierarchy: StudyHierarchyData| {
                           StoreScp::emit_event(StoreScpEvent::OnStudyCompleted, ScpEventData {
                               message: "Study completed successfully".to_string(),
                               data: Some(ScpEventDetails {
@@ -339,7 +551,12 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                                   series_instance_uid: None,
                                   tags: None,
                                   error: None,
-                                  study: Some(study_hierarchy),
+                                  study: Some(study_hierarchy.clone()),
+                                  project_id: study_hierarchy.project_id.clone(),
+                                  called_ae_title: study_hierarchy.called_ae_title.clone(),
+                                  calling_ae_title: study_hierarchy.calling_ae_title.clone(),
+                                  move_originator_ae_title: study_hierarchy.move_originator_ae_title.clone(),
+                                  move_originator_message_id: study_hierarchy.move_originator_message_id,
                               }),
                           });
                       }))) => {
@@ -356,6 +573,11 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                                       tags: None,
                                       error: Some(e.to_string()),
                                       study: None,
+                                      project_id: None,
+                                      called_ae_title: None,
+                                      calling_ae_title: None,
+                                      move_originator_ae_title: None,
+                                      move_originator_message_id: None,
                                   }),
                               });
                               error!("{}", Report::from_error(e));
@@ -411,12 +633,26 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
 pub struct StoreScpOptions {
     /// Enable verbose logging (default: false)
     pub verbose: Option<bool>,
-    /// Application Entity title for this SCP (default: "STORE-SCP")
+    /// Deprecated alias for calledAeTitle
     pub calling_ae_title: Option<String>,
+    /// Called AE title for the shared/global route (default: "STORE-SCP")
+    pub called_ae_title: Option<String>,
+    /// Project-specific Called AE routes for direct C-STORE pushes
+    pub project_ae_routes: Option<Vec<StoreScpProjectAeRoute>>,
+    /// Project-specific Move Originator AE routes for C-MOVE sub-operations
+    pub project_move_ae_routes: Option<Vec<StoreScpProjectMoveAeRoute>>,
+    /// Storage configurations indexed by projectId
+    pub project_storages: Option<Vec<StoreScpProjectStorage>>,
+    /// PACS Calling AE titles allowed on inbound C-STORE associations to the global C-MOVE route
+    pub move_calling_ae_titles: Option<Vec<String>>,
     /// Enforce strict PDU length limits (default: false)
     pub strict: Option<bool>,
     /// Maximum PDU length in bytes (default: 16384)
     pub max_pdu_length: Option<u32>,
+    /// Optional timeout in seconds for waiting on incoming association data
+    pub read_timeout_seconds: Option<u32>,
+    /// Optional timeout in seconds for sending association data
+    pub write_timeout_seconds: Option<u32>,
     /// Abstract syntax (SOP Class) acceptance mode (default: 'AllStorage')
     pub abstract_syntax_mode: Option<AbstractSyntaxMode>,
     /// Custom abstract syntaxes (SOP Class UIDs) to accept when mode is 'Custom'
@@ -444,6 +680,31 @@ pub struct StoreScpOptions {
     pub extract_tags: Option<Vec<String>>,
     /// Custom private tags to extract with user-defined names
     pub extract_custom_tags: Option<Vec<CustomTag>>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct StoreScpProjectStorage {
+    pub project_id: String,
+    pub storage_backend: Option<StorageBackendType>,
+    pub s3_config: Option<S3Config>,
+    pub out_dir: Option<String>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct StoreScpProjectAeRoute {
+    pub called_ae_title: String,
+    pub project_id: String,
+    pub allowed_calling_ae_titles: Option<Vec<String>>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct StoreScpProjectMoveAeRoute {
+    pub move_originator_ae_title: String,
+    pub project_id: String,
+    pub allowed_calling_ae_titles: Option<Vec<String>>,
 }
 
 /**
@@ -559,10 +820,10 @@ impl StoreScp {
               .finish(),
         );
 
-        let mut calling_ae_title: String = String::from("STORE-SCP");
-        if options.calling_ae_title.is_some() {
-            calling_ae_title = options.calling_ae_title.unwrap();
-        }
+        let called_ae_title = options
+            .called_ae_title
+            .or(options.calling_ae_title)
+            .unwrap_or_else(|| "STORE-SCP".to_string());
         let mut strict: bool = false;
         if options.strict.is_some() {
             strict = options.strict.unwrap();
@@ -593,12 +854,41 @@ impl StoreScp {
         
         let abstract_syntaxes = options.abstract_syntaxes.unwrap_or_default();
         let transfer_syntaxes = options.transfer_syntaxes.unwrap_or_default();
+        let project_storages = options.project_storages.unwrap_or_default().into_iter().map(|storage| {
+            ProjectStorage {
+                project_id: storage.project_id,
+                storage_backend: storage.storage_backend.unwrap_or(StorageBackendType::Filesystem),
+                s3_config: storage.s3_config,
+                out_dir: storage.out_dir,
+            }
+        }).collect();
+        let project_ae_routes = options.project_ae_routes.unwrap_or_default().into_iter().map(|route| {
+            ProjectAeRoute {
+                called_ae_title: route.called_ae_title,
+                project_id: route.project_id,
+                allowed_calling_ae_titles: route.allowed_calling_ae_titles.unwrap_or_default().into_iter().collect(),
+            }
+        }).collect();
+        let project_move_ae_routes: Vec<ProjectMoveAeRoute> = options.project_move_ae_routes.unwrap_or_default().into_iter().map(|route| {
+            ProjectMoveAeRoute {
+                move_originator_ae_title: route.move_originator_ae_title,
+                project_id: route.project_id,
+                allowed_calling_ae_titles: route.allowed_calling_ae_titles.unwrap_or_default().into_iter().collect(),
+            }
+        }).collect();
+        let move_calling_ae_titles = options.move_calling_ae_titles.unwrap_or_default().into_iter().collect();
         
         StoreScp {
             verbose,
-            calling_ae_title,
+            called_ae_title,
+            project_ae_routes,
+            project_move_ae_routes,
+            project_storages,
+            move_calling_ae_titles,
             strict,
             max_pdu_length,
+            read_timeout_seconds: options.read_timeout_seconds,
+            write_timeout_seconds: options.write_timeout_seconds,
             port: options.port,
             out_dir: options.out_dir,
             study_timeout,
@@ -651,6 +941,7 @@ impl StoreScp {
      */
     #[napi]
     pub fn start(&mut self) -> napi::Result<()> {
+        self.validate_configuration()?;
         info!("Starting server...");
         if self.storage_backend == StorageBackendType::S3 {
             if let Some(ref s3_config) = self.s3_config {
@@ -675,13 +966,33 @@ impl StoreScp {
             info!("Using Filesystem storage backend");
         }
 
+        for storage in &self.project_storages {
+            if storage.storage_backend == StorageBackendType::S3 {
+                let config = storage.s3_config.clone().expect("validated project S3 config");
+                RUNTIME.block_on(async move {
+                    let bucket = build_s3_bucket(&config);
+                    check_s3_connectivity(&bucket).await;
+                });
+            } else if let Some(out_dir) = storage.out_dir.as_deref() {
+                std::fs::create_dir_all(out_dir).map_err(|error| {
+                    napi::Error::from_reason(format!("Could not create project output directory: {error}"))
+                })?;
+            }
+        }
+
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         
         let args = StoreScp {
             verbose: self.verbose,
-            calling_ae_title: self.calling_ae_title.clone(),
+            called_ae_title: self.called_ae_title.clone(),
+            project_ae_routes: self.project_ae_routes.clone(),
+            project_move_ae_routes: self.project_move_ae_routes.clone(),
+            project_storages: self.project_storages.clone(),
+            move_calling_ae_titles: self.move_calling_ae_titles.clone(),
             strict: self.strict,
             max_pdu_length: self.max_pdu_length,
+            read_timeout_seconds: self.read_timeout_seconds,
+            write_timeout_seconds: self.write_timeout_seconds,
             port: self.port,
             out_dir: self.out_dir.clone(),
             study_timeout: self.study_timeout,
@@ -980,6 +1291,80 @@ pub(crate) fn create_cecho_response(message_id: u16) -> InMemDicomObject<Standar
         ),
         DataElement::new(tags::STATUS, VR::US, dicom_value!(U16, [0x0000])),
     ])
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn project_route_checks_called_and_calling_ae_titles() {
+        let access = ScpAccessControl {
+            global_called_ae_title: "CURATION_SCP".to_string(),
+            move_calling_ae_titles: HashSet::from(["HOSPITAL_PACS".to_string()]),
+            project_routes: HashMap::from([(
+                "PROJECT_A".to_string(),
+                HashSet::from(["APP_SCU".to_string()]),
+            )]),
+            allow_legacy_global_route: false,
+        };
+
+        assert!(access.check_access("CURATION_SCP", "APP_SCU", "PROJECT_A", None).is_ok());
+        assert_eq!(
+            access.check_access("CURATION_SCP", "OTHER_SCU", "PROJECT_A", None),
+            Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized)
+        );
+        assert_eq!(
+            access.check_access("CURATION_SCP", "APP_SCU", "UNKNOWN_AE", None),
+            Err(AssociationRJServiceUserReason::CalledAETitleNotRecognized)
+        );
+        assert!(access.check_access("CURATION_SCP", "HOSPITAL_PACS", "CURATION_SCP", None).is_ok());
+        assert_eq!(
+            access.check_access("CURATION_SCP", "OTHER_PACS", "CURATION_SCP", None),
+            Err(AssociationRJServiceUserReason::CallingAETitleNotRecognized)
+        );
+    }
+
+    #[test]
+    fn project_ids_are_safe_path_segments() {
+        assert!(valid_project_id("project_01-A"));
+        assert!(!valid_project_id("../project"));
+        assert!(!valid_project_id("project/name"));
+        assert!(!valid_project_id(""));
+    }
+
+    #[test]
+    fn move_sub_operations_cannot_use_direct_push_routes() {
+        let route = ProjectAeRoute {
+            called_ae_title: "PROJECT_A".to_string(),
+            project_id: "project-a".to_string(),
+            allowed_calling_ae_titles: HashSet::new(),
+        };
+
+        assert_eq!(
+            resolve_ingress_route("PROJECT_A", "CURATION_SCP", Some(&route), None, None, None, "IMPORT_SCU"),
+            Some(("project-a".to_string(), None, None))
+        );
+        assert!(resolve_ingress_route(
+            "PROJECT_A", "CURATION_SCP", Some(&route), None, Some("MOVE_SCU"), Some(7), "HOSPITAL_PACS"
+        ).is_none());
+    }
+
+    #[test]
+    fn move_originator_ae_selects_configured_project() {
+        let route = ProjectMoveAeRoute {
+            move_originator_ae_title: "PORTAL_A".to_string(),
+            project_id: "project-a".to_string(),
+            allowed_calling_ae_titles: HashSet::from(["HOSPITAL_PACS".to_string()]),
+        };
+        assert_eq!(
+            resolve_ingress_route("CURATION_SCP", "CURATION_SCP", None, Some(&route), Some("PORTAL_A"), Some(417), "HOSPITAL_PACS"),
+            Some(("project-a".to_string(), Some("PORTAL_A".to_string()), Some(417)))
+        );
+        assert!(resolve_ingress_route("CURATION_SCP", "CURATION_SCP", None, Some(&route), Some("PORTAL_B"), Some(417), "HOSPITAL_PACS").is_none());
+        assert!(resolve_ingress_route("CURATION_SCP", "CURATION_SCP", None, Some(&route), Some("PORTAL_A"), None, "HOSPITAL_PACS").is_none());
+        assert!(resolve_ingress_route("CURATION_SCP", "CURATION_SCP", None, Some(&route), Some("PORTAL_A"), Some(417), "OTHER_PACS").is_none());
+    }
 }
 
 /// SOP Class configuration object

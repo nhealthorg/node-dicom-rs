@@ -15,7 +15,7 @@ import { MoveScu } from 'node-dicom-rs';
 const moveScu = new MoveScu({
   addr: '127.0.0.1:4242',           // PACS address
   callingAeTitle: 'MY_SCU',          // Your AE title
-  calledAeTitle: 'ORTHANC',          // PACS AE title
+  calledAeTitle: 'HOSPITAL_PACS',    // PACS AE title
   maxPduLength: 16384,               // Optional: Max PDU size
   verbose: true                       // Optional: Enable logging
 });
@@ -26,7 +26,7 @@ const result = await moveScu.moveStudy({
     StudyInstanceUID: '1.2.840.113619.2.55.3.4.1762893313.19303.1234567890.123',
     QueryRetrieveLevel: 'STUDY'
   },
-  moveDestination: 'DESTINATION_AE',  // Must be configured in source PACS
+  moveDestination: 'CURATION_SCP',    // Same fixed StoreSCP AE for every project
   queryModel: 'StudyRoot',
   onSubOperation: (err, event) => {
     console.log(`Progress: ${event.data?.completed}/${event.data?.remaining + event.data?.completed}`);
@@ -37,6 +37,17 @@ const result = await moveScu.moveStudy({
 });
 
 console.log(`Moved ${result.completed} of ${result.total} instances`);
+```
+
+For a shared multi-project StoreSCP, configure a distinct `callingAeTitle` per project and map each title to a project using `StoreScp.projectMoveAeRoutes`. The clinical PACS still sends every sub-operation to the same fixed `moveDestination`; it includes the originating MoveSCU AE in `Move Originator AE Title (0000,1030)` for static routing.
+
+See the [Multi-Tenant DICOM Ingestion guide](./multi-tenancy.md) for the combined StoreSCP/MoveScu configuration, PACS requirements, and routing behavior.
+
+```javascript
+const projectAMoveScu = new MoveScu({ addr: 'pacs:104', callingAeTitle: 'PORTAL_PRJ_A', calledAeTitle: 'HOSPITAL_PACS' });
+const projectBMoveScu = new MoveScu({ addr: 'pacs:104', callingAeTitle: 'PORTAL_PRJ_B', calledAeTitle: 'HOSPITAL_PACS' });
+
+await projectAMoveScu.moveStudy({ query: { StudyInstanceUID: '1.2.3', QueryRetrieveLevel: 'STUDY' }, moveDestination: 'CURATION_SCP' });
 ```
 
 ## Configuration Options
@@ -94,6 +105,8 @@ moveStudy(
 - **onCompleted**: Optional callback when move operation completes
 
 **Returns**: Promise resolving to `MoveResult` with counts of transferred instances
+
+For project routing, assign each project's `MoveScu` a distinct `callingAeTitle` and map it in `StoreScp.projectMoveAeRoutes`. Configure the clinical PACS to send all C-MOVE sub-operations to the same fixed StoreSCP Called AE. The originator AE must be present in C-STORE sub-operations; an unknown originator or missing originator Message ID is rejected. Static routes are shared configuration, so multi-process and multi-replica StoreSCP deployments need no in-memory job registry or routing affinity.
 
 ## Query Models
 
