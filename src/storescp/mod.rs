@@ -19,6 +19,7 @@ use dicom_ul::pdu::{AssociationRJServiceUserReason, UserIdentity};
 mod sop_classes;
 
 use crate::utils::{CustomTag, S3Config, build_s3_bucket, check_s3_connectivity};
+use crate::object::{ExtractedFrameMetadata, FrameMetadataOptions};
 
 mod transfer;
 mod store_async;
@@ -317,6 +318,8 @@ pub struct StoreScp {
     pub(crate) extract_tags: Vec<String>,
     /// Custom DICOM tags to extract (with user-defined names)
     pub(crate) extract_custom_tags: Vec<CustomTag>,
+    /// Optional per-file Functional Group tag extraction
+    pub(crate) extract_frame_metadata: Option<FrameMetadataOptions>,
     /// Abstract syntax acceptance mode
     pub(crate) abstract_syntax_mode: AbstractSyntaxMode,
     /// Custom abstract syntaxes (SOP Class UIDs)
@@ -406,6 +409,8 @@ pub struct ScpEventDetails {
     pub series_instance_uid: Option<String>,
     /// Extracted DICOM tags (flat key-value pairs)
     pub tags: Option<HashMap<String, String>>,
+    /// Optional selected Shared and Per-frame Functional Group values
+    pub frame_metadata: Option<ExtractedFrameMetadata>,
     /// Error message (for OnError events)
     pub error: Option<String>,
     /// Study completion data with full hierarchy
@@ -466,6 +471,8 @@ pub struct InstanceHierarchyData {
     pub file: String,
     /// Instance + Equipment level tags only
     pub tags: Option<HashMap<String, String>>,
+    /// Optional selected Shared and Per-frame Functional Group values
+    pub frame_metadata: Option<ExtractedFrameMetadata>,
 }
 
 
@@ -521,6 +528,7 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                   store_with_file_meta: args.store_with_file_meta,
                   extract_tags: args.extract_tags.clone(),
                   extract_custom_tags: args.extract_custom_tags.clone(),
+                  extract_frame_metadata: args.extract_frame_metadata.clone(),
                   abstract_syntax_mode: args.abstract_syntax_mode.clone(),
                   abstract_syntaxes: args.abstract_syntaxes.clone(),
                   transfer_syntax_mode: args.transfer_syntax_mode.clone(),
@@ -550,6 +558,7 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                                   study_instance_uid: None,
                                   series_instance_uid: None,
                                   tags: None,
+                                  frame_metadata: None,
                                   error: None,
                                   study: Some(study_hierarchy.clone()),
                                   project_id: study_hierarchy.project_id.clone(),
@@ -571,6 +580,7 @@ async fn run(args: StoreScp, mut shutdown_rx: tokio::sync::oneshot::Receiver<()>
                                       study_instance_uid: None,
                                       series_instance_uid: None,
                                       tags: None,
+                                      frame_metadata: None,
                                       error: Some(e.to_string()),
                                       study: None,
                                       project_id: None,
@@ -680,6 +690,8 @@ pub struct StoreScpOptions {
     pub extract_tags: Option<Vec<String>>,
     /// Custom private tags to extract with user-defined names
     pub extract_custom_tags: Option<Vec<CustomTag>>,
+    /// Optional selected tags from Shared and Per-frame Functional Groups
+    pub extract_frame_metadata: Option<FrameMetadataOptions>,
 }
 
 #[napi(object)]
@@ -843,6 +855,7 @@ impl StoreScp {
         // Use provided tags or empty (user must specify)
         let extract_tags = options.extract_tags.unwrap_or_default();
         let extract_custom_tags = options.extract_custom_tags.unwrap_or_default();
+        let extract_frame_metadata = options.extract_frame_metadata;
         
         // Debug: Log what tags we're extracting
         info!("StoreSCP configured with {} extract_tags: {:?}", extract_tags.len(), extract_tags);
@@ -897,6 +910,7 @@ impl StoreScp {
             store_with_file_meta,
             extract_tags,
             extract_custom_tags,
+            extract_frame_metadata,
             abstract_syntax_mode,
             abstract_syntaxes,
             transfer_syntax_mode,
@@ -1001,6 +1015,7 @@ impl StoreScp {
             store_with_file_meta: self.store_with_file_meta,
             extract_tags: self.extract_tags.clone(),
             extract_custom_tags: self.extract_custom_tags.clone(),
+            extract_frame_metadata: self.extract_frame_metadata.clone(),
             abstract_syntax_mode: self.abstract_syntax_mode.clone(),
             abstract_syntaxes: self.abstract_syntaxes.clone(),
             transfer_syntax_mode: self.transfer_syntax_mode.clone(),

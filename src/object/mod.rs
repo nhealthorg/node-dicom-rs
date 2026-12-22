@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use dicom_dictionary_std::tags;
 use dicom_core::header::Tag;
 use dicom_object::{ open_file, DefaultDicomObject};
+use napi::bindgen_prelude::Either;
 use snafu::prelude::*;
 use napi::JsError;
 use s3::Bucket;
@@ -113,6 +114,524 @@ pub struct TagDataInfo {
     pub mime_type: Option<String>,
     /// Number of raw bytes in the tag payload
     pub byte_length: u32,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct FrameMetadataOptions {
+    pub frame_content_tags: Option<Vec<String>>,
+    pub plane_position_tags: Option<Vec<String>>,
+    pub plane_orientation_tags: Option<Vec<String>>,
+    pub pixel_measures_tags: Option<Vec<String>>,
+    pub max_frames: Option<u32>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug, Default)]
+pub struct FrameMetadataGroupValues {
+    pub frame_content: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub plane_position: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub plane_orientation: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub pixel_measures: Option<HashMap<String, Either<String, Vec<String>>>>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct FrameMetadataFrame {
+    pub frame_number: u32,
+    pub frame_content: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub plane_position: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub plane_orientation: Option<HashMap<String, Either<String, Vec<String>>>>,
+    pub pixel_measures: Option<HashMap<String, Either<String, Vec<String>>>>,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct FrameMetadataDiagnostic {
+    pub code: String,
+    pub message: String,
+    #[napi(ts_type = "'warning' | 'error'")]
+    pub severity: String,
+}
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct ExtractedFrameMetadata {
+    pub number_of_frames: u32,
+    pub shared: FrameMetadataGroupValues,
+    pub frames: Vec<FrameMetadataFrame>,
+    pub diagnostics: Vec<FrameMetadataDiagnostic>,
+}
+
+const DEFAULT_FRAME_METADATA_LIMIT: u32 = 10_000;
+const NUMBER_OF_FRAMES_TAG: Tag = Tag(0x0028, 0x0008);
+const SHARED_FUNCTIONAL_GROUPS_SEQUENCE: Tag = Tag(0x5200, 0x9229);
+const PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE: Tag = Tag(0x5200, 0x9230);
+const FRAME_CONTENT_SEQUENCE: Tag = Tag(0x0020, 0x9111);
+const PLANE_POSITION_SEQUENCE: Tag = Tag(0x0020, 0x9113);
+const PLANE_ORIENTATION_SEQUENCE: Tag = Tag(0x0020, 0x9116);
+const PIXEL_MEASURES_SEQUENCE: Tag = Tag(0x0028, 0x9110);
+
+fn frame_metadata_diagnostic(
+    code: &str,
+    message: impl Into<String>,
+    severity: &str,
+) -> FrameMetadataDiagnostic {
+    FrameMetadataDiagnostic {
+        code: code.to_string(),
+        message: message.into(),
+        severity: severity.to_string(),
+    }
+}
+
+fn sequence_items<'a>(
+    obj: &'a dicom_object::InMemDicomObject<dicom_dictionary_std::StandardDataDictionary>,
+    sequence_tag: Tag,
+    diagnostics: &mut Vec<FrameMetadataDiagnostic>,
+) -> Option<&'a [dicom_object::InMemDicomObject<dicom_dictionary_std::StandardDataDictionary>]> {
+    let element = match obj.element(sequence_tag) {
+        Ok(element) => element,
+        Err(_) => return None,
+    };
+
+    match element.value().items() {
+        Some(items) => Some(items),
+        None => {
+            diagnostics.push(frame_metadata_diagnostic(
+                "FRAME_METADATA_VALUE_UNREADABLE",
+                format!("DICOM element {sequence_tag} is not a sequence"),
+                "warning",
+            ));
+            None
+        }
+    }
+}
+
+fn extract_functional_group_values(
+    item: &dicom_object::InMemDicomObject<dicom_dictionary_std::StandardDataDictionary>,
+    sequence_tag: Tag,
+    tag_names: &[String],
+    diagnostics: &mut Vec<FrameMetadataDiagnostic>,
+) -> Option<HashMap<String, Either<String, Vec<String>>>> {
+    if tag_names.is_empty() {
+        return None;
+    }
+
+    let Some(items) = sequence_items(item, sequence_tag, diagnostics) else {
+        if item.element(sequence_tag).is_err() {
+            diagnostics.push(frame_metadata_diagnostic(
+                "FUNCTIONAL_GROUP_SEQUENCE_MISSING",
+                format!("Functional group sequence {sequence_tag} is missing"),
+                "warning",
+            ));
+        }
+        return None;
+    };
+
+    if items.is_empty() {
+        diagnostics.push(frame_metadata_diagnostic(
+            "FUNCTIONAL_GROUP_SEQUENCE_MISSING",
+            format!("Functional group sequence {sequence_tag} has no items"),
+            "warning",
+        ));
+        return None;
+    }
+
+    if items.len() > 1 {
+        diagnostics.push(frame_metadata_diagnostic(
+            "FUNCTIONAL_GROUP_ITEM_COUNT_MISMATCH",
+            format!("Functional group sequence {sequence_tag} has {} items; using the first", items.len()),
+            "warning",
+        ));
+    }
+
+    let mut values = HashMap::new();
+    for tag_name in tag_names {
+        let tag = match crate::utils::dicom_tags::parse_tag(tag_name) {
+            Ok(tag) => tag,
+            Err(error) => {
+                diagnostics.push(frame_metadata_diagnostic(
+                    "FRAME_METADATA_TAG_INVALID",
+                    format!("Requested tag {tag_name} is invalid: {error}"),
+                    "error",
+                ));
+                continue;
+            }
+        };
+
+        let element = match items[0].element(tag) {
+            Ok(element) => element,
+            Err(_) => continue,
+        };
+        let Some(value) = element.value().primitive() else {
+            diagnostics.push(frame_metadata_diagnostic(
+                "FRAME_METADATA_VALUE_UNREADABLE",
+                format!("Requested tag {tag_name} is not a primitive value"),
+                "warning",
+            ));
+            continue;
+        };
+
+        let strings = value.to_multi_str();
+        let value = if strings.len() == 1 {
+            Either::A(strings[0].clone())
+        } else {
+            Either::B(strings.to_vec())
+        };
+        values.insert(tag_name.clone(), value);
+    }
+
+    (!values.is_empty()).then_some(values)
+}
+
+fn extract_frame_groups(
+    item: &dicom_object::InMemDicomObject<dicom_dictionary_std::StandardDataDictionary>,
+    options: &FrameMetadataOptions,
+    diagnostics: &mut Vec<FrameMetadataDiagnostic>,
+) -> FrameMetadataGroupValues {
+    FrameMetadataGroupValues {
+        frame_content: extract_functional_group_values(
+            item,
+            FRAME_CONTENT_SEQUENCE,
+            options.frame_content_tags.as_deref().unwrap_or_default(),
+            diagnostics,
+        ),
+        plane_position: extract_functional_group_values(
+            item,
+            PLANE_POSITION_SEQUENCE,
+            options.plane_position_tags.as_deref().unwrap_or_default(),
+            diagnostics,
+        ),
+        plane_orientation: extract_functional_group_values(
+            item,
+            PLANE_ORIENTATION_SEQUENCE,
+            options.plane_orientation_tags.as_deref().unwrap_or_default(),
+            diagnostics,
+        ),
+        pixel_measures: extract_functional_group_values(
+            item,
+            PIXEL_MEASURES_SEQUENCE,
+            options.pixel_measures_tags.as_deref().unwrap_or_default(),
+            diagnostics,
+        ),
+    }
+}
+
+pub(crate) fn extract_frame_metadata_from_dataset(
+    obj: &dicom_object::InMemDicomObject<dicom_dictionary_std::StandardDataDictionary>,
+    options: &FrameMetadataOptions,
+) -> ExtractedFrameMetadata {
+    let mut diagnostics = Vec::new();
+    let number_of_frames = match obj.element(NUMBER_OF_FRAMES_TAG) {
+        Ok(element) => match element.to_str().ok().and_then(|value| value.trim().parse::<u32>().ok()) {
+            Some(count) if count > 0 => count,
+            _ => {
+                diagnostics.push(frame_metadata_diagnostic(
+                    "FRAME_COUNT_INVALID",
+                    "NumberOfFrames must be a positive integer; using 1",
+                    "error",
+                ));
+                1
+            }
+        },
+        Err(_) => 1,
+    };
+
+    let shared_items = sequence_items(obj, SHARED_FUNCTIONAL_GROUPS_SEQUENCE, &mut diagnostics);
+    if let Some(items) = shared_items {
+        if items.len() > 1 {
+            diagnostics.push(frame_metadata_diagnostic(
+                "SHARED_FUNCTIONAL_GROUP_ITEM_COUNT",
+                format!("Shared Functional Groups Sequence has {} items; using the first", items.len()),
+                "warning",
+            ));
+        }
+    }
+    let has_shared_selection = options.frame_content_tags.as_ref().is_some_and(|tags| !tags.is_empty())
+        || options.plane_position_tags.as_ref().is_some_and(|tags| !tags.is_empty())
+        || options.plane_orientation_tags.as_ref().is_some_and(|tags| !tags.is_empty())
+        || options.pixel_measures_tags.as_ref().is_some_and(|tags| !tags.is_empty());
+    let shared = match shared_items.and_then(|items| items.first()) {
+        Some(item) => extract_frame_groups(item, options, &mut diagnostics),
+        None => {
+            if has_shared_selection && obj.element(SHARED_FUNCTIONAL_GROUPS_SEQUENCE).is_err() {
+                diagnostics.push(frame_metadata_diagnostic(
+                    "SHARED_FUNCTIONAL_GROUP_SEQUENCE_MISSING",
+                    "Shared Functional Groups Sequence is missing",
+                    "warning",
+                ));
+            }
+            FrameMetadataGroupValues::default()
+        }
+    };
+
+    let per_frame_items = sequence_items(obj, PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE, &mut diagnostics);
+    let observed_frames = per_frame_items.map_or(0, |items| items.len());
+    if observed_frames != number_of_frames as usize && (observed_frames > 0 || number_of_frames > 1) {
+        diagnostics.push(frame_metadata_diagnostic(
+            "PER_FRAME_FUNCTIONAL_GROUP_COUNT_MISMATCH",
+            format!("NumberOfFrames is {number_of_frames}, but Per-frame Functional Groups Sequence has {observed_frames} items"),
+            "warning",
+        ));
+    }
+    let expected_frames = (number_of_frames as usize).max(observed_frames);
+    let frame_limit = options.max_frames.unwrap_or(DEFAULT_FRAME_METADATA_LIMIT) as usize;
+    if expected_frames > frame_limit {
+        diagnostics.push(frame_metadata_diagnostic(
+            "FRAME_METADATA_LIMIT_EXCEEDED",
+            format!("Frame metadata has {expected_frames} frames, exceeding the configured limit of {frame_limit}"),
+            "warning",
+        ));
+    }
+    let frame_count = expected_frames.min(frame_limit);
+
+    let frames = (0..frame_count)
+        .map(|frame_index| {
+            let groups = per_frame_items
+                .and_then(|items| items.get(frame_index))
+                .map(|item| extract_frame_groups(item, options, &mut diagnostics))
+                .unwrap_or_default();
+            FrameMetadataFrame {
+                frame_number: frame_index as u32,
+                frame_content: groups.frame_content,
+                plane_position: groups.plane_position,
+                plane_orientation: groups.plane_orientation,
+                pixel_measures: groups.pixel_measures,
+            }
+        })
+        .collect();
+
+    ExtractedFrameMetadata {
+        number_of_frames,
+        shared,
+        frames,
+        diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod frame_metadata_tests {
+    use super::*;
+    use dicom_core::{dicom_value, DataElement, Length, VR};
+    use dicom_core::value::Value;
+    use dicom_object::InMemDicomObject;
+
+    fn put_sequence(
+        obj: &mut InMemDicomObject,
+        tag: Tag,
+        items: Vec<InMemDicomObject>,
+    ) {
+        obj.put(DataElement::new(
+            tag,
+            VR::SQ,
+            Value::new_sequence(items, Length::UNDEFINED),
+        ));
+    }
+
+    fn enhanced_frame(temporal_position: u32, z_position: &str) -> InMemDicomObject {
+        let mut frame_content = InMemDicomObject::new_empty();
+        frame_content.put(DataElement::new(
+            Tag(0x0020, 0x9128),
+            VR::UL,
+            dicom_value!(U32, temporal_position),
+        ));
+        frame_content.put(DataElement::new(
+            Tag(0x0020, 0x9056),
+            VR::SH,
+            dicom_value!(Str, "stack-a"),
+        ));
+        frame_content.put(DataElement::new(
+            Tag(0x0020, 0x9157),
+            VR::UL,
+            dicom_value!(U32, [temporal_position, 7]),
+        ));
+
+        let mut plane_position = InMemDicomObject::new_empty();
+        plane_position.put(DataElement::new(
+            Tag(0x0020, 0x0032),
+            VR::DS,
+            dicom_value!(Strs, ["0", "1", z_position]),
+        ));
+
+        let mut plane_orientation = InMemDicomObject::new_empty();
+        plane_orientation.put(DataElement::new(
+            Tag(0x0020, 0x0037),
+            VR::DS,
+            dicom_value!(Strs, ["1", "0", "0", "0", "1", "0"]),
+        ));
+
+        let mut frame = InMemDicomObject::new_empty();
+        put_sequence(&mut frame, FRAME_CONTENT_SEQUENCE, vec![frame_content]);
+        put_sequence(&mut frame, PLANE_POSITION_SEQUENCE, vec![plane_position]);
+        put_sequence(&mut frame, PLANE_ORIENTATION_SEQUENCE, vec![plane_orientation]);
+        frame
+    }
+
+    #[test]
+    fn extracts_selected_shared_and_per_frame_values_without_flattening() {
+        let mut pixel_measures = InMemDicomObject::new_empty();
+        pixel_measures.put(DataElement::new(
+            Tag(0x0028, 0x0030),
+            VR::DS,
+            dicom_value!(Strs, ["0.7", "0.8"]),
+        ));
+        pixel_measures.put(DataElement::new(
+            Tag(0x0018, 0x0050),
+            VR::DS,
+            dicom_value!(Str, "1.25"),
+        ));
+        let mut shared_item = InMemDicomObject::new_empty();
+        put_sequence(&mut shared_item, PIXEL_MEASURES_SEQUENCE, vec![pixel_measures]);
+
+        let mut dataset = InMemDicomObject::new_empty();
+        dataset.put(DataElement::new(
+            NUMBER_OF_FRAMES_TAG,
+            VR::IS,
+            dicom_value!(Str, "2"),
+        ));
+        put_sequence(&mut dataset, SHARED_FUNCTIONAL_GROUPS_SEQUENCE, vec![shared_item]);
+        put_sequence(
+            &mut dataset,
+            PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![enhanced_frame(1, "2.5"), enhanced_frame(2, "3.5")],
+        );
+        let original = format!("{dataset:?}");
+
+        let options = FrameMetadataOptions {
+            frame_content_tags: Some(vec![
+                "TemporalPositionIndex".to_string(),
+                "DimensionIndexValues".to_string(),
+            ]),
+            plane_position_tags: Some(vec!["ImagePositionPatient".to_string()]),
+            plane_orientation_tags: Some(vec!["ImageOrientationPatient".to_string()]),
+            pixel_measures_tags: Some(vec![
+                "PixelSpacing".to_string(),
+                "SliceThickness".to_string(),
+            ]),
+            max_frames: None,
+        };
+
+        let result = extract_frame_metadata_from_dataset(&dataset, &options);
+
+        assert_eq!(result.number_of_frames, 2);
+        assert_eq!(result.frames.len(), 2);
+        assert_eq!(result.frames[0].frame_number, 0);
+        assert_eq!(result.frames[1].frame_number, 1);
+        assert!(result.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "FUNCTIONAL_GROUP_SEQUENCE_MISSING"
+        }));
+        assert!(result.diagnostics.iter().all(|diagnostic| {
+            diagnostic.severity == "warning"
+        }));
+
+        let first_content = result.frames[0].frame_content.as_ref().unwrap();
+        assert!(matches!(
+            &first_content["TemporalPositionIndex"],
+            Either::A(value) if value == "1"
+        ));
+        assert!(matches!(
+            &first_content["DimensionIndexValues"],
+            Either::B(values) if values == &["1", "7"]
+        ));
+        assert!(!first_content.contains_key("StackID"));
+
+        let first_position = result.frames[0].plane_position.as_ref().unwrap();
+        assert!(matches!(
+            &first_position["ImagePositionPatient"],
+            Either::B(values) if values == &["0", "1", "2.5"]
+        ));
+        assert!(result.frames[0].plane_orientation.is_some());
+
+        let shared_measures = result.shared.pixel_measures.as_ref().unwrap();
+        assert!(matches!(
+            &shared_measures["PixelSpacing"],
+            Either::B(values) if values == &["0.7", "0.8"]
+        ));
+        assert!(matches!(
+            &shared_measures["SliceThickness"],
+            Either::A(value) if value == "1.25"
+        ));
+        assert_eq!(format!("{dataset:?}"), original);
+        assert_eq!(format!("{dataset:?}"), original);
+    }
+
+    #[test]
+    fn defaults_legacy_single_frame_and_reports_invalid_counts_and_limits() {
+        let mut legacy = InMemDicomObject::new_empty();
+        legacy.put(DataElement::new(
+            Tag(0x0020, 0x0100),
+            VR::IS,
+            dicom_value!(Str, "4"),
+        ));
+        let legacy_result = extract_frame_metadata_from_dataset(
+            &legacy,
+            &FrameMetadataOptions {
+                frame_content_tags: Some(vec!["TemporalPositionIndex".to_string()]),
+                ..FrameMetadataOptions::default()
+            },
+        );
+        assert_eq!(legacy_result.number_of_frames, 1);
+        assert_eq!(legacy_result.frames.len(), 1);
+        assert!(legacy_result.frames[0].frame_content.is_none());
+
+        let mut invalid_count = InMemDicomObject::new_empty();
+        invalid_count.put(DataElement::new(
+            NUMBER_OF_FRAMES_TAG,
+            VR::IS,
+            dicom_value!(Str, "0"),
+        ));
+        put_sequence(
+            &mut invalid_count,
+            PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![InMemDicomObject::new_empty(), InMemDicomObject::new_empty()],
+        );
+        let limited = extract_frame_metadata_from_dataset(
+            &invalid_count,
+            &FrameMetadataOptions {
+                max_frames: Some(1),
+                ..FrameMetadataOptions::default()
+            },
+        );
+        assert_eq!(limited.number_of_frames, 1);
+        assert_eq!(limited.frames.len(), 1);
+        assert!(limited.diagnostics.iter().any(|d| d.code == "FRAME_COUNT_INVALID"));
+        assert!(limited
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "PER_FRAME_FUNCTIONAL_GROUP_COUNT_MISMATCH"));
+        assert!(limited
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "FRAME_METADATA_LIMIT_EXCEEDED"));
+    }
+
+    #[test]
+    fn reports_missing_requested_functional_group_sequences() {
+        let mut dataset = InMemDicomObject::new_empty();
+        dataset.put(DataElement::new(
+            NUMBER_OF_FRAMES_TAG,
+            VR::IS,
+            dicom_value!(Str, "1"),
+        ));
+        put_sequence(
+            &mut dataset,
+            PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+            vec![InMemDicomObject::new_empty()],
+        );
+
+        let result = extract_frame_metadata_from_dataset(
+            &dataset,
+            &FrameMetadataOptions {
+                frame_content_tags: Some(vec!["TemporalPositionIndex".to_string()]),
+                ..FrameMetadataOptions::default()
+            },
+        );
+
+        assert!(result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "FUNCTIONAL_GROUP_SEQUENCE_MISSING"));
+    }
 }
 
 /// Encapsulated non-image document stored in a DICOM file
@@ -784,6 +1303,34 @@ impl DicomFile {
         let result = extract_tags_flat(obj, &tag_names, &custom);
         
         Ok(result)
+    }
+
+    /**
+     * Extract selected values from Shared and Per-frame Functional Groups.
+     *
+     * The result keeps shared and frame-specific values separate, preserves
+     * multi-valued attributes, and does not read Pixel Data or modify the file.
+     *
+     * @param options - Functional-group tag selection and optional frame limit
+     * @returns Frame metadata and structural diagnostics
+     * @throws Error if no file is open
+     */
+    #[napi]
+    pub fn extract_frame_metadata(
+        &self,
+        options: Option<FrameMetadataOptions>,
+    ) -> Result<ExtractedFrameMetadata, JsError> {
+        let dicom_ref = self.dicom_file.lock().unwrap();
+        let obj = dicom_ref.as_ref().ok_or_else(|| {
+            JsError::from(napi::Error::from_reason(
+                "File not opened. Call open() first.".to_string(),
+            ))
+        })?;
+
+        Ok(extract_frame_metadata_from_dataset(
+            obj,
+            &options.unwrap_or_default(),
+        ))
     }
 
     /**

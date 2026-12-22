@@ -559,6 +559,36 @@ receiver.onFileStored((err, event) => {
 });
 ```
 
+#### extractFrameMetadata
+
+**Type:** `FrameMetadataOptions` (optional)<br>
+**Default:** Disabled
+
+Select tags from the known Shared and Per-frame Functional Group sequences. This is independent of `extractTags`: root-level values remain under `data.tags`, while selected frame values appear under `data.frameMetadata`.
+
+```typescript
+const receiver = new StoreScp({
+  port: 11112,
+  extractTags: ['NumberOfFrames', 'TemporalPositionIdentifier'],
+  extractFrameMetadata: {
+    frameContentTags: ['TemporalPositionIndex', 'InStackPositionNumber'],
+    planePositionTags: ['ImagePositionPatient'],
+    pixelMeasuresTags: ['PixelSpacing'],
+    maxFrames: 10000
+  }
+});
+
+receiver.onFileStored((error, event) => {
+  const data = event.data;
+  if (!error && data) {
+    console.log(data.tags?.TemporalPositionIdentifier);
+    console.log(data.frameMetadata?.frames[0]?.frameContent?.TemporalPositionIndex);
+  }
+});
+```
+
+Frame numbers are zero-based, multi-valued DICOM elements remain arrays, and Shared values are not copied into frames. Metadata is extracted after `onBeforeStore` from the object that is stored. Diagnostics never reject C-STORE. When configured, the same per-instance metadata is included in `onStudyCompleted`; it is not merged into study- or series-level tags. The default-disabled option leaves existing event values unchanged. This feature reads no Pixel Data and is not a complete DICOM IOD validator.
+
 #### extractCustomTags
 
 **Type:** `CustomTag[]` (optional)  

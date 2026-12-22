@@ -19,6 +19,7 @@ The `DicomFile` class provides comprehensive methods to read, parse, extract dat
 | Method | Type | Return Type | Description |
 |--------|------|-------------|-------------|
 | `extract(tags, customTags?)` | Sync | `Record<string, string>` | Extract specific tags as flat object |
+| `extractFrameMetadata(options?)` | Sync | `ExtractedFrameMetadata` | Select values from Shared and Per-frame Functional Groups |
 | `updateTags(updates)` | Sync | `string` | Update tag values in memory (call saveAsDicom to persist) |
 | `toJson(pretty?)` | Sync | `string` | Get entire DICOM as JSON string (no file I/O) |
 | `dump()` | Sync | `void` | Print formatted DICOM structure to stdout |
@@ -246,6 +247,27 @@ console.log(data);
 
 file.close();
 ```
+
+### TypeScript Autocomplete
+### Frame Metadata Extraction
+
+`extractFrameMetadata()` selectively reads values from Shared and Per-frame Functional Groups. It keeps these values separate from the flat root-level tags returned by `extract()` and does not read Pixel Data or modify the DICOM object.
+
+```typescript
+const frameMetadata = file.extractFrameMetadata({
+    frameContentTags: ['TemporalPositionIndex', 'DimensionIndexValues'],
+    planePositionTags: ['ImagePositionPatient'],
+    planeOrientationTags: ['ImageOrientationPatient'],
+    pixelMeasuresTags: ['PixelSpacing', 'SliceThickness']
+});
+
+console.log(frameMetadata.frames[0]?.frameContent?.TemporalPositionIndex);
+console.log(frameMetadata.diagnostics);
+```
+
+Values with multiple DICOM components are returned as `string[]`; scalar values are returned as strings. `frameNumber` is zero-based. Shared values remain under `shared` and are not copied into individual frames. With no `NumberOfFrames`, the method assumes one frame. Structural issues are returned as diagnostics and do not alter the source object. This selective extraction is not a complete validation of DICOM IOD requirements.
+
+Use the per-group tag options to choose exactly which known functional-group tags to read. `maxFrames` optionally limits result size; exceeding the limit produces a diagnostic rather than silently truncating the frame list.
 
 ### TypeScript Autocomplete
 

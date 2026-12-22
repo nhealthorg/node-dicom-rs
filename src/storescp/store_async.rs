@@ -21,6 +21,7 @@ use serde::Serialize;
 use async_trait::async_trait;
 
 use crate::storescp::{create_cecho_response, create_cstore_response, transfer::ABSTRACT_SYNTAXES, ScpEventDetails, StudyHierarchyData, SeriesHierarchyData, InstanceHierarchyData};
+use crate::object::extract_frame_metadata_from_dataset;
 use crate::utils::{build_s3_bucket, s3_put_object, CustomTag};
 use crate::utils::dicom_tags::{parse_tag, get_tag_scope, TagScope};
 
@@ -158,6 +159,8 @@ struct InstanceHierarchy {
     file: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<HashMap<String, String>>,
+    #[serde(skip)]
+    frame_metadata: Option<crate::object::ExtractedFrameMetadata>,
 }
 
 lazy_static::lazy_static! {
@@ -701,6 +704,8 @@ async fn inner(
                                     crate::storescp::StorageBackendType::S3 => format!("s3://{}/{}", selected_s3_config.unwrap().bucket, storage_key),
                                 };
 
+                                let frame_metadata = args.extract_frame_metadata.as_ref()
+                                    .map(|options| extract_frame_metadata_from_dataset(&obj_to_save, options));
 
                                 // Emit the OnFileStored event with flat tags
                                 on_file_stored(ScpEventDetails {
@@ -711,6 +716,7 @@ async fn inner(
                                     study_instance_uid: Some(study_instance_uid.clone()),
                                     series_instance_uid: Some(series_instance_uid.clone()),
                                     tags,
+                                    frame_metadata: frame_metadata.clone(),
                                     error: None,
                                     study: None,
                                     project_id: project_id.map(str::to_string),
@@ -773,6 +779,7 @@ async fn inner(
                                         transfer_syntax_uid: transfer_syntax_uid.clone(),
                                         file: file_path_str.clone(),
                                         tags: instance_tags.clone(),
+                                        frame_metadata: frame_metadata.clone(),
                                     };
                                     
                                     if let Some(series_entry) = series_entry {
@@ -812,6 +819,7 @@ async fn inner(
                                                             transfer_syntax_uid: i.transfer_syntax_uid,
                                                             file: i.file,
                                                             tags: i.tags,
+                                                            frame_metadata: i.frame_metadata,
                                                         }
                                                     }).collect();
                                                     
